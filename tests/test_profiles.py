@@ -7,6 +7,8 @@ checks and demand context without altering the 0/1/2 exit-code contract.
 from __future__ import annotations
 
 import pytest
+from hypothesis import given
+import hypothesis.strategies as st
 
 import emlint
 from emlint.checks import ALL_CHECKS
@@ -42,6 +44,11 @@ def test_complete_context_produces_verdicts():
     assert not detectability.passed
 
 
+def test_default_battery_omits_opt_in_mechanism_arity():
+    report = emlint.check("error(0.1) D0 D1 D2")
+    assert "mechanism_arity" not in {result.name for result in report.results}
+
+
 def test_profile_restricts_battery_to_enabled_checks():
     report = emlint.check("error(0.1) D0 L0\ndetector D0", profile="strict-dem")
     ran = {r.name for r in report.results}
@@ -56,6 +63,17 @@ def test_profile_restricts_battery_to_enabled_checks():
     assert all(
         r.status == "verdict" for r in report.results if r.name != "detectability"
     )
+
+
+def test_graphlike_decoder_alias_retained_for_v024_compatibility():
+    alias = PROFILES["graphlike-decoder"]
+    canonical = PROFILES["graphlike"]
+    assert alias.enabled_checks == canonical.enabled_checks
+    assert alias.context_requirements == canonical.context_requirements
+    assert alias.severity_overrides == canonical.severity_overrides
+
+    report = emlint.check("error(0.1) D0 L0\ndetector D0", profile="graphlike-decoder")
+    assert report.profile == "graphlike-decoder"
 
 
 def test_unknown_profile_raises_value_error():
@@ -139,12 +157,12 @@ def test_skipped_results_do_not_trigger_exit_code_2():
             "duplicates": ALL_CHECKS["duplicates"],
             "sensitivity": ALL_CHECKS["sensitivity"],
         },
-        profile="graphlike-decoder",
+        profile="graphlike",
     )
-    # graphlike-decoder demands decoder context for every check; both selected
-    # checks are heuristic, so both surface as plain skips.
+    # graphlike no longer demands a decoder context field, so the selected
+    # checks run normally on this tiny model.
     assert {r.name for r in report.results} == {"duplicates", "sensitivity"}
-    assert all(r.status == "skipped" for r in report.results)
+    assert all(r.status != "skipped" for r in report.results)
     assert not report.has_errors()
     assert not report.has_warnings()
     assert report.all_passed()
@@ -152,13 +170,14 @@ def test_skipped_results_do_not_trigger_exit_code_2():
 
 def test_inconclusive_deterministic_check_triggers_exit_2():
     """An error-severity check without its required context is inconclusive
-    and must surface as exit 2 (has_warnings), never a silent exit 0."""
+    and must surface as exit 2 (has_inconclusive), never a silent exit 0."""
     report = emlint.check("error(0.1) D0 L0\ndetector D0", profile="strict-dem")
     detectability = next(r for r in report.results if r.name == "detectability")
     assert detectability.status == "inconclusive"
     assert detectability.severity == "error"
     assert not report.has_errors()
     assert report.has_warnings()
+    assert report.has_inconclusive()
 
 
 def test_heuristic_check_cannot_be_upgraded_to_error():
@@ -212,9 +231,6 @@ def test_applicability_skip_status_splits_the_two_skip_sources():
 # Hypothesis: property-based tests
 # ---------------------------------------------------------------------------
 
-from hypothesis import given  # noqa: E402
-import hypothesis.strategies as st  # noqa: E402
-
 _ROLES = st.sampled_from(
     [
         "memory",
@@ -241,12 +257,12 @@ def test_detectability_verdict_or_skip_never_silent_pass(role, complete):
     if role in unsupported and complete is not True:
         # Declared unsupported role → plain exit-neutral skip.
         assert detectability.status == "skipped"
-    elif complete is None:
-        # circuit_role declared but complete_syndrome missing → inconclusive
-        # (error-severity check without its required context).
-        assert detectability.status == "inconclusive"
-    else:
+    elif complete is True:
+        # Explicit complete_syndrome=true claim re-enables the invariant.
         assert detectability.status == "verdict"
+    else:
+        # Missing or false complete_syndrome → inconclusive.
+        assert detectability.status == "inconclusive"
 
 
 @given(

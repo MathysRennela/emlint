@@ -11,6 +11,7 @@ import stim
 from emlint import frontends
 from emlint.checks import (
     ALL_CHECKS,
+    DEFAULT_CHECKS,
     check_boundary_symmetry,
     check_connectivity,
     check_correctability,
@@ -23,6 +24,7 @@ from emlint.checks import (
 )
 from emlint.model import ErrorMechanism, ErrorModel, RepeatBlock
 from emlint.report import CheckFn, PropertyResult, Report, format_json, format_text
+from emlint.profiles import ContextValue
 
 _SCOPE_LOCAL_CHECKS = {
     check_detectability,
@@ -45,6 +47,50 @@ def _is_optimized_builtin(name: str, fn: CheckFn) -> bool:
         and fn is ALL_CHECKS[name]
         and fn in (_SCOPE_LOCAL_CHECKS | _CROSS_SCOPE_CHECKS)
     )
+
+
+def _parse_nonnegative_count(value: object, name: str) -> int | None:
+    """Parse exact integer context counts without truncating invalid values."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a non-negative integer, not a boolean")
+    if isinstance(value, int):
+        count = value
+    elif isinstance(value, str):
+        try:
+            count = int(value)
+        except ValueError as exc:
+            raise ValueError(f"{name} must be a non-negative integer") from exc
+    else:
+        raise ValueError(f"{name} must be a non-negative integer")
+    if count < 0:
+        raise ValueError(f"{name} must be non-negative")
+    return count
+
+
+def _parse_detector_ids(value: object) -> frozenset[int] | None:
+    """Parse exact detector IDs from a context list or comma-separated value."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        raw_ids = [] if not value.strip() else value.split(",")
+    elif isinstance(value, (list, tuple)):
+        raw_ids = list(value)
+    else:
+        raise ValueError("expected_detector_ids must be a list of non-negative IDs")
+
+    ids: list[int] = []
+    for raw_id in raw_ids:
+        detector_id = _parse_nonnegative_count(raw_id, "expected_detector_ids entry")
+        if detector_id is None:
+            raise ValueError(
+                "expected_detector_ids entries must be non-negative integers"
+            )
+        ids.append(detector_id)
+    if len(ids) != len(set(ids)):
+        raise ValueError("expected_detector_ids must not contain duplicates")
+    return frozenset(ids)
 
 
 class _FlattenCache:
@@ -80,6 +126,13 @@ class _ReadOnlyModelView:
     error_mechanisms: tuple[ErrorMechanism | RepeatBlock, ...]
     detector_coords: Mapping[int, tuple[float, ...]]
     unknown_instructions: tuple[str, ...]
+    expected_observables: int | None
+    expected_detector_ids: frozenset[int] | None
+    fault_provenance: str | None
+    transformation_note: str | None
+    circuit_generation_path: str | None
+    circuit_converter: str | None
+    circuit_converter_version: str | None
     _source: ErrorModel
     _cache: _FlattenCache | None
     _validated: bool
@@ -93,6 +146,13 @@ class _ReadOnlyModelView:
             "error_mechanisms",
             "detector_coords",
             "unknown_instructions",
+            "expected_observables",
+            "expected_detector_ids",
+            "fault_provenance",
+            "transformation_note",
+            "circuit_generation_path",
+            "circuit_converter",
+            "circuit_converter_version",
         }
     )
 
@@ -111,6 +171,17 @@ class _ReadOnlyModelView:
         )
         object.__setattr__(
             self, "unknown_instructions", tuple(model.unknown_instructions)
+        )
+        object.__setattr__(self, "expected_observables", model.expected_observables)
+        object.__setattr__(self, "expected_detector_ids", model.expected_detector_ids)
+        object.__setattr__(self, "fault_provenance", model.fault_provenance)
+        object.__setattr__(self, "transformation_note", model.transformation_note)
+        object.__setattr__(
+            self, "circuit_generation_path", model.circuit_generation_path
+        )
+        object.__setattr__(self, "circuit_converter", model.circuit_converter)
+        object.__setattr__(
+            self, "circuit_converter_version", model.circuit_converter_version
         )
         object.__setattr__(self, "_source", model)
         object.__setattr__(self, "_cache", cache)
@@ -149,11 +220,13 @@ def _defensive_model(
         observables=set(model.observables),
         error_mechanisms=list(mechanisms),
         detector_coords=dict(model.detector_coords),
+        unknown_instructions=list(model.unknown_instructions),
     )
 
 
 __all__ = [
     "ALL_CHECKS",
+    "DEFAULT_CHECKS",
     "CheckFn",
     "ErrorModel",
     "Report",
@@ -167,7 +240,7 @@ def check(
     source: stim.DetectorErrorModel | str | Path,
     checks: dict[str, CheckFn] | None = None,
     *,
-    context: dict[str, bool | str] | None = None,
+    context: dict[str, ContextValue] | None = None,
     profile: str | None = None,
     disabled_checks: list[str] | None = None,
     allow_severity_downgrade: bool = False,
@@ -182,12 +255,16 @@ def check(
         for backward compatibility; use an explicit ``Path`` when the input
         could be ambiguous.
     checks:
-        Dict of ``{name: check_fn}`` to run.  Defaults to ``ALL_CHECKS``.
+        Dict of ``{name: check_fn}`` to run. Defaults to ``DEFAULT_CHECKS``;
+        decoder-family-specific checks such as ``mechanism_arity`` remain
+        available through ``ALL_CHECKS``, an explicit selection, or a profile.
     context:
         Applicability metadata (e.g. ``circuit_role``, ``complete_syndrome``).
         A check whose required context is missing or whose declared circuit
         role is unsupported returns an explicit skipped result instead of a
-        verdict; omissions are never silent.
+        verdict; omissions are never silent. ``expected_observables`` accepts an
+        exact integer (or its decimal CLI string). ``expected_detector_ids``
+        declares the exact detector set for sparse labels.
     profile:
         Name of a profile from :data:`emlint.profiles.PROFILES`. When given
         without *checks*, restricts the battery to the profile's enabled
@@ -223,7 +300,7 @@ def check(
         print(report.all_passed())
     """
     if checks is None:
-        checks = ALL_CHECKS
+        checks = DEFAULT_CHECKS
 
     profile_obj = None
     if profile is not None:
@@ -234,7 +311,7 @@ def check(
                 f"Unknown profile {profile!r}. Available: {', '.join(PROFILES)}."
             )
         profile_obj = PROFILES[profile]
-        if checks is ALL_CHECKS:
+        if checks is ALL_CHECKS or checks is DEFAULT_CHECKS:
             checks = {
                 name: ALL_CHECKS[name]
                 for name in profile_obj.enabled_checks
@@ -280,7 +357,43 @@ def check(
             "or a raw DEM string."
         )
 
+    expected_count = _parse_nonnegative_count(
+        run_context.get("expected_observables"), "expected_observables"
+    )
+    expected_detector_ids = _parse_detector_ids(
+        run_context.get("expected_detector_ids")
+    )
+    fault_provenance = run_context.get("fault_provenance")
+    if fault_provenance is not None and not isinstance(fault_provenance, str):
+        fault_provenance = str(fault_provenance)
+    transformation_note = run_context.get("transformation_note")
+    if transformation_note is not None and not isinstance(transformation_note, str):
+        transformation_note = str(transformation_note)
+    circuit_generation_path = run_context.get("circuit_generation_path")
+    if circuit_generation_path is not None and not isinstance(
+        circuit_generation_path, str
+    ):
+        circuit_generation_path = str(circuit_generation_path)
+    circuit_converter = run_context.get("circuit_converter")
+    if circuit_converter is not None and not isinstance(circuit_converter, str):
+        circuit_converter = str(circuit_converter)
+    circuit_converter_version = run_context.get("circuit_converter_version")
+    if circuit_converter_version is not None and not isinstance(
+        circuit_converter_version, str
+    ):
+        circuit_converter_version = str(circuit_converter_version)
+    dem_assembly = run_context.get("dem_assembly")
+    if dem_assembly is not None and not isinstance(dem_assembly, (bool, str)):
+        raise ValueError("dem_assembly must be a string or boolean")
+
     model = frontends.from_stim_dem(dem)
+    model.expected_observables = expected_count
+    model.expected_detector_ids = expected_detector_ids
+    model.fault_provenance = fault_provenance
+    model.transformation_note = transformation_note
+    model.circuit_generation_path = circuit_generation_path
+    model.circuit_converter = circuit_converter
+    model.circuit_converter_version = circuit_converter_version
     has_repeats = any(isinstance(item, RepeatBlock) for item in model.error_mechanisms)
     model._validate_tree()
     use_flattened_path = not has_repeats
@@ -338,8 +451,10 @@ def check(
             # *inconclusive* (exit 2), never a silent skip: a profile run
             # without its required context must not let a DEM bug hide behind
             # exit 0. applicability_skip() assigns the status; the result
-            # carries the matching severity so Report.has_errors/has_warnings
-            # can apply the 0/1/2 contract.
+            # carries the matching severity so Report.has_errors /
+            # has_warning_verdicts / has_inconclusive can apply the 0/1/2
+            # contract (inconclusive drives exit 2 even under --severity
+            # error).
             skip_reason, skip_status = skip
             results.append(
                 PropertyResult(
@@ -372,7 +487,7 @@ def check(
             # matches what the caller knows about the DEM's origin
             from emlint.checks import apply_duplicates_dem_assembly
 
-            apply_duplicates_dem_assembly(results[-1], run_context.get("dem_assembly"))
+            apply_duplicates_dem_assembly(results[-1], dem_assembly)
         # Apply profile-declared severity overrides after the check ran.
         # Downgrades are rejected here unless explicitly opted into via
         # allow_severity_downgrade — the same gate the CLI enforces for config

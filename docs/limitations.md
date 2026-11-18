@@ -62,6 +62,6 @@ runtime in the number of repeat rounds.
 
 ## API stability
 
-The seven production check names, the basic CLI, and the report formats are the
+The fifteen production check names, the basic CLI, and the report formats are the
 intended v0.2 user contract. Internal classes, traversal strategy, caching, and
 experimental checks may change before v1.0.

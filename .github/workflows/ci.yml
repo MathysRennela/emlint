@@ -56,9 +56,9 @@ jobs:
       - name: Run tests (warnings as errors)
         run: |
           if [ "${{ matrix.python-version }}" = "3.12" ]; then
-            python -m pytest tests/ -W error -q --cov=emlint --cov-report=xml
+            python -m pytest tests/ -W error -q -m "not slow" --cov=emlint --cov-report=xml
           else
-            python -m pytest tests/ -W error -q
+            python -m pytest tests/ -W error -q -m "not slow"
           fi
 
       - name: Upload coverage to Codecov

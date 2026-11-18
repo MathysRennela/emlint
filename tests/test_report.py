@@ -211,6 +211,7 @@ def test_format_json_has_top_level_fields():
     assert "all_passed" in data
     assert "has_errors" in data
     assert "has_warnings" in data
+    assert "has_inconclusive" in data
     assert "results" in data
 
 
@@ -393,8 +394,8 @@ def test_skipped_does_not_affect_exit_code_semantics():
 
 
 def test_inconclusive_surfaces_as_exit_2_not_exit_1():
-    """An inconclusive deterministic check drives exit 2 (has_warnings), never
-    exit 1 (has_errors) and never a silent exit 0. This is the documented
+    """An inconclusive deterministic check drives exit 2 (has_inconclusive),
+    never exit 1 (has_errors) and never a silent exit 0. This is the documented
     applicability contract; see emlint.profiles and tests/test_profiles.py."""
     inconclusive = PropertyResult(
         name="detectability",
@@ -407,6 +408,7 @@ def test_inconclusive_surfaces_as_exit_2_not_exit_1():
     assert report.all_passed()
     assert not report.has_errors()
     assert report.has_warnings()
+    assert report.has_inconclusive()
 
 
 def test_sarif_excludes_non_verdict_results():
@@ -442,8 +444,8 @@ def test_report_default_profile_is_none():
 
 
 def test_format_text_stamps_profile():
-    text = format_text(_profiled_report("graphlike-decoder"))
-    assert "[profile] graphlike-decoder" in text
+    text = format_text(_profiled_report("graphlike"))
+    assert "[profile] graphlike" in text
 
 
 def test_format_text_omits_profile_when_none():

@@ -249,12 +249,61 @@ def test_same_decomposition_components_are_not_mixed():
     model = from_stim_dem(dem)
     result = assert_failed(check_duplicates(model))
     group = result.counter_example_data["groups"][0]
-    assert group["decompositions"] == [("decomposed", (((2,), ()), ((0,), ())))]
+    assert group["decompositions"] == [("decomposed", (((0,), ()), ((2,), ())))]
 
 
 # ---------------------------------------------------------------------------
 # Multiple distinct duplicate groups
 # ---------------------------------------------------------------------------
+
+
+def test_all_decomposed_mixed_group_is_intentional_by_default():
+    import stim
+    from emlint.frontends import from_stim_dem
+
+    dem = stim.DetectorErrorModel(
+        "error(0.001) D0 D1 ^ D2\n"
+        "error(0.002) D0 ^ D1 D2\n"
+        "detector D0\ndetector D1\ndetector D2"
+    )
+    result = check_duplicates(from_stim_dem(dem))
+
+    assert result.passed
+    assert "all-decomposed group(s) treated as intentional" in result.message
+
+
+def test_skipped_all_decomposed_groups_are_disclosed_alongside_real_duplicates():
+    import stim
+    from emlint.frontends import from_stim_dem
+
+    dem = stim.DetectorErrorModel(
+        "error(0.001) D0 D1 ^ D2\n"
+        "error(0.002) D0 ^ D1 D2\n"
+        "error(0.01) D3 L0\n"
+        "error(0.02) D3 L0\n"
+        "detector D0\ndetector D1\ndetector D2\ndetector D3"
+    )
+    result = assert_failed(check_duplicates(from_stim_dem(dem)))
+
+    assert "all-decomposed group(s)" in result.message
+    assert result.counter_example_data["skipped_all_decomposed_count"] == 1
+
+
+def test_all_decomposed_mixed_group_fails_when_opted_in():
+    import stim
+    from emlint.frontends import from_stim_dem
+
+    dem = stim.DetectorErrorModel(
+        "error(0.001) D0 D1 ^ D2\n"
+        "error(0.002) D0 ^ D1 D2\n"
+        "detector D0\ndetector D1\ndetector D2"
+    )
+    result = assert_failed(
+        check_duplicates(from_stim_dem(dem), flag_mixed_decompositions=True)
+    )
+
+    assert "all-decomposed" not in result.message
+    assert result.counter_example_data["skipped_all_decomposed_count"] == 0
 
 
 def test_two_independent_duplicate_groups_counted():

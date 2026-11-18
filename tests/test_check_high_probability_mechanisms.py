@@ -48,3 +48,22 @@ def test_custom_threshold():
 @pytest.mark.parametrize("p", [0.01, 0.1, 0.29, 0.3])
 def test_valid_never_fail(p):
     assert check_high_probability_mechanisms(_model(_mech(p))).passed
+
+
+def test_allow_erasure_passes_high_probability_mechanism():
+    # With the flag set the effective threshold becomes 1.0, so a heralded
+    # erasure-class mechanism (p in (0, 1]) no longer trips the check.
+    result = check_high_probability_mechanisms(_model(_mech(0.99)), allow_erasure=True)
+    assert result.passed
+    assert "≤ 1.0" in result.message
+
+
+def test_allow_erasure_false_still_flags_high_probability_mechanism():
+    result = check_high_probability_mechanisms(_model(_mech(0.99)), allow_erasure=False)
+    assert not result.passed
+
+
+def test_allow_erasure_must_be_boolean():
+    result = check_high_probability_mechanisms(_model(_mech(0.1)), allow_erasure="yes")
+    assert result.status == "skipped"
+    assert "allow_erasure must be a boolean" in result.message

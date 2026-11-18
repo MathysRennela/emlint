@@ -7,15 +7,22 @@ passes. Profiles never alter the 0/1/2 exit-code contract.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import dataclass, replace
+from typing import Literal, TypeAlias
+
+ContextValue: TypeAlias = bool | str | int | list[int] | tuple[int, ...]
 
 # Checks whose invariant is deterministic; these alone may be upgraded to
 # "error" by a severity override (heuristic checks cannot). These are also the
 # error-severity checks: if one is skipped for missing context, it must surface
 # as inconclusive (exit 2), never a silent skip.
 _DETERMINISTIC_CHECKS = frozenset(
-    {"connectivity", "detectability", "observable_coverage", "probability_bounds"}
+    {
+        "connectivity",
+        "detectability",
+        "observable_coverage",
+        "probability_bounds",
+    }
 )
 
 # Circuit roles under which a check's verdict is meaningless. A run declaring
@@ -37,7 +44,11 @@ class Profile:
 
     name: str
     description: str
-    # Check names enabled by this profile (subset of the production registry).
+    # Check names this profile allows. Intended as a subset of the production
+    # registry (ALL_CHECKS). Names outside that registry (experimental checks)
+    # are recorded for gating and documentation only: emlint.check() and the
+    # CLI intersect this list with ALL_CHECKS, so they do not run until they
+    # ship in production.
     enabled_checks: tuple[str, ...]
     # Maps a check name (or "*" for every enabled check) to context fields the
     # profile demands before that check may emit a verdict.
@@ -68,6 +79,7 @@ PROFILES: dict[str, Profile] = {
             "correctability",
             "detectability",
             "duplicates",
+            "gauge_detectors",
             "null_mechanism",
             "observable_coverage",
             "probability_bounds",
@@ -78,11 +90,12 @@ PROFILES: dict[str, Profile] = {
         ),
         severity_overrides=(("connectivity", "error"),),
     ),
-    "graphlike-decoder": Profile(
-        name="graphlike-decoder",
+    "graphlike": Profile(
+        name="graphlike",
         description=(
-            "For DEMs decoded by a graphlike matcher; requires an explicit "
-            "decoder assumption on every check."
+            "For DEMs decoded by a graphlike matcher; enables the mechanism_arity "
+            "arity check (warning, default threshold) and linear_independence "
+            "(warning; dependent observables are legitimate in degenerate codes)."
         ),
         enabled_checks=(
             "boundary_symmetry",
@@ -90,17 +103,21 @@ PROFILES: dict[str, Profile] = {
             "correctability",
             "detectability",
             "duplicates",
+            "gauge_detectors",
+            "linear_independence",
+            "mechanism_arity",
             "observable_coverage",
             "probability_bounds",
             "sensitivity",
         ),
-        context_requirements=(("*", ("decoder",)),),
+        context_requirements=(),
     ),
     "surface-code-circuit": Profile(
         name="surface-code-circuit",
         description=(
             "Circuit-level surface-code DEMs where geometric heuristics are "
-            "meaningful; no additional context demands."
+            "meaningful; no additional context demands. Enables hook_errors "
+            "and temporal_span."
         ),
         enabled_checks=(
             "boundary_symmetry",
@@ -108,9 +125,12 @@ PROFILES: dict[str, Profile] = {
             "correctability",
             "detectability",
             "duplicates",
+            "gauge_detectors",
+            "hook_errors",
             "observable_coverage",
             "probability_bounds",
             "sensitivity",
+            "temporal_span",
         ),
     ),
     "subsystem-code": Profile(
@@ -133,6 +153,17 @@ PROFILES: dict[str, Profile] = {
         context_requirements=(("correctability", ("circuit_role",)),),
     ),
 }
+
+# v0.2.4 exposed this profile under its old name. Keep it as an alias so the
+# rename to "graphlike" is additive for existing CLI/config users.
+PROFILES["graphlike-decoder"] = replace(
+    PROFILES["graphlike"],
+    name="graphlike-decoder",
+    description=(
+        "Deprecated alias for the 'graphlike' profile; retained for "
+        "compatibility with v0.2.4 configuration."
+    ),
+)
 
 
 def validate_severity_override(
@@ -175,7 +206,7 @@ def parse_context_value(raw: str) -> bool | str:
 
 def _skip_reason(
     check_name: str,
-    context: dict[str, bool | str],
+    context: dict[str, ContextValue],
     profile: Profile | None,
 ) -> tuple[str, bool] | None:
     """Return (reason, declared_unsupported_role) or None if the check may run."""
@@ -193,6 +224,9 @@ def _skip_reason(
             True,
         )
     required = list(_CHECK_REQUIRED_CONTEXT.get(check_name, ()))
+    if check_name == "detectability" and "complete_syndrome" in context:
+        if context.get("complete_syndrome") is not True:
+            return ("complete_syndrome must be true for detectability", False)
     if profile is not None:
         required = list(
             dict.fromkeys(required + list(profile.required_context_for(check_name)))
@@ -205,7 +239,7 @@ def _skip_reason(
 
 def applicability_skip_reason(
     check_name: str,
-    context: dict[str, bool | str],
+    context: dict[str, ContextValue],
     profile: Profile | None,
 ) -> str | None:
     """Return why *check_name* must be skipped, or None if it may run.
@@ -225,7 +259,7 @@ def applicability_skip_reason(
 
 def applicability_skip(
     check_name: str,
-    context: dict[str, bool | str],
+    context: dict[str, ContextValue],
     profile: Profile | None,
 ) -> tuple[str, Literal["skipped", "inconclusive"]] | None:
     """Return (reason, status) why *check_name* must not emit a verdict, or None.

@@ -296,3 +296,21 @@ def test_only_null_mechanisms_are_reported(p_null, dets, p_live):
         check_null_mechanism(_model(_mech(p_null), _mech(p_live, dets)))
     )
     assert len(result.counter_example_data["mechanisms"]) == 1
+
+
+def test_repeated_target_provenance_is_reported():
+    """A null mechanism folded from repeated targets carries provenance."""
+    from emlint.model import ErrorMechanism
+
+    model = _model(
+        ErrorMechanism(
+            probability=0.25,
+            detectors=frozenset(),
+            observables=frozenset(),
+            repeated_targets=("D0",),
+        )
+    )
+    result = assert_failed(check_null_mechanism(model))
+    assert "folded from repeated targets" in result.counter_example
+    assert "D0" in result.counter_example
+    assert result.counter_example_data["repeated_targets"] == [["D0"]]

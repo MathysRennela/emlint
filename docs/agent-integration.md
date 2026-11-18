@@ -143,7 +143,7 @@ emlint check composed.dem --profile surface-code-circuit
   `skipped` result (exit-neutral), not a false error.
 - `complete_syndrome=true` re-enables `detectability` on roles that would
   otherwise skip it.
-- Profiles (`strict-dem`, `graphlike-decoder`, `surface-code-circuit`,
+- Profiles (`strict-dem`, `graphlike`, `surface-code-circuit`,
   `subsystem-code`) bundle check selection and context demands; see the
   [CLI reference](cli.md).
 

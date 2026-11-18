@@ -24,6 +24,8 @@ import emlint
 from emlint.checks import ALL_CHECKS
 from emlint.model import ErrorMechanism, ErrorModel, RepeatBlock
 
+pytestmark = pytest.mark.slow
+
 # ---------------------------------------------------------------------------
 # Strategies
 # ---------------------------------------------------------------------------

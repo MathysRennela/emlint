@@ -9,13 +9,14 @@ import sys
 if sys.version_info >= (3, 11):
     import tomllib
 else:  # pragma: no cover - Python 3.10 compatibility
-    import tomli as tomllib
+    import tomli as tomllib  # ty: ignore[unresolved-import]
 
 from pathlib import Path
 from typing import Any
 
 import emlint
-from emlint.checks import ALL_CHECKS
+from emlint.checks import ALL_CHECKS, DEFAULT_CHECKS
+from emlint.profiles import ContextValue
 from emlint.report import format_json, format_sarif, format_text
 
 
@@ -87,7 +88,13 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="KEY=VALUE",
         action="append",
         default=None,
-        help="Applicability metadata, e.g. --context circuit_role=memory. "
+        help="Applicability metadata, e.g. --context circuit_role=memory or "
+        "--context expected_detector_ids=0,2,5. "
+        "Fault-location provenance: --context fault_provenance=elementary "
+        "(or transformed) and --context transformation_note=... . "
+        "Circuit-conversion provenance: --context circuit_generation_path=..., "
+        "--context circuit_converter=..., and "
+        "--context circuit_converter_version=... . "
         "Repeatable. Checks whose required context is missing are reported "
         "as skipped, never silently omitted.",
     )
@@ -111,10 +118,19 @@ def _project_settings(source: str) -> dict[str, Any]:
         return {}
     with path.open("rb") as handle:
         document = tomllib.load(handle)
-    settings = document.get("tool", {}).get("emlint", {})
+    tool = document.get("tool", {})
+    if not isinstance(tool, dict):
+        raise TypeError("[tool] must be a TOML table")
+    settings = tool.get("emlint", {})
     if not isinstance(settings, dict):
         raise TypeError("[tool.emlint] must be a TOML table")
     return settings
+
+
+def _invalid_config(message: str) -> None:
+    """Report an invalid configuration and exit with the documented code 3."""
+    print(f"emlint: invalid configuration: {message}", file=sys.stderr)
+    sys.exit(3)
 
 
 def _names(value: str | list[str] | None) -> list[str] | None:
@@ -127,10 +143,10 @@ def _names(value: str | list[str] | None) -> list[str] | None:
     raise ValueError("check lists must be comma-separated strings or TOML arrays")
 
 
-def _parse_context_args(pairs: list[str] | None) -> dict[str, bool | str]:
+def _parse_context_args(pairs: list[str] | None) -> dict[str, ContextValue]:
     from emlint.profiles import parse_context_value
 
-    context: dict[str, bool | str] = {}
+    context: dict[str, ContextValue] = {}
     if not pairs:
         return context
     for pair in pairs:
@@ -152,21 +168,21 @@ def main() -> None:
     try:
         settings = _project_settings(args.source)
     except (OSError, tomllib.TOMLDecodeError, TypeError, ValueError) as exc:
-        parser.error(f"Invalid project configuration: {exc}")
+        _invalid_config(f"Invalid project configuration: {exc}")
 
     try:
         configured_only = _names(settings.get("only"))
         configured_ignore = _names(settings.get("ignore")) or []
     except ValueError as exc:
-        parser.error(f"Invalid project configuration: {exc}")
+        _invalid_config(f"Invalid project configuration: {exc}")
 
     configured_context = settings.get("context", {})
     if not isinstance(configured_context, dict):
-        parser.error("[tool.emlint] context must be a TOML table")
+        _invalid_config("[tool.emlint] context must be a TOML table")
 
     configured_overrides = settings.get("severity_overrides", {})
     if not isinstance(configured_overrides, dict):
-        parser.error(
+        _invalid_config(
             "[tool.emlint] severity_overrides must be a table of "
             "check-name = severity"
         )
@@ -182,8 +198,10 @@ def main() -> None:
     if profile_name is not None:
         from emlint.profiles import PROFILES
 
+        if not isinstance(profile_name, str):
+            _invalid_config(f"Unknown profile {profile_name!r}")
         if profile_name not in PROFILES:
-            parser.error(
+            _invalid_config(
                 f"Unknown profile {profile_name!r}. Available: {', '.join(PROFILES)}."
             )
         profile_obj = PROFILES[profile_name]
@@ -195,14 +213,19 @@ def main() -> None:
         if (args.only or args.check)
         else configured_only
     )
-    ignored = (_names(args.ignore) if args.ignore else configured_ignore) or []
-    names = list(selected) if selected is not None else list(ALL_CHECKS)
+    ignored = (
+        _names(args.ignore) if args.ignore is not None else configured_ignore
+    ) or []
+    if selected is not None:
+        names = list(selected)
+    elif profile_obj is not None:
+        names = [name for name in ALL_CHECKS if name in profile_obj.enabled_checks]
+    else:
+        names = list(DEFAULT_CHECKS)
     names = [name for name in names if name not in ignored]
-    if profile_obj is not None and selected is None:
-        names = [name for name in names if name in profile_obj.enabled_checks]
     unknown = [name for name in names + ignored if name not in ALL_CHECKS]
     if unknown:
-        parser.error(
+        _invalid_config(
             f"Unknown check(s): {', '.join(dict.fromkeys(unknown))}. "
             f"Available: {', '.join(ALL_CHECKS)}."
         )
@@ -211,7 +234,7 @@ def main() -> None:
     if profile_obj is not None:
         outside = sorted(set(checks) - set(profile_obj.enabled_checks))
         if outside and set(checks) != set(ALL_CHECKS):
-            parser.error(
+            _invalid_config(
                 f"check(s) {', '.join(outside)} are outside profile "
                 f"{profile_name!r}; drop the profile or the explicit check "
                 "selection."
@@ -219,10 +242,14 @@ def main() -> None:
 
     output_format = args.format or settings.get("format", "text")
     severity = args.severity or settings.get("severity", "warning")
+    if not isinstance(output_format, str):
+        _invalid_config("format must be one of: text, json, sarif")
+    if not isinstance(severity, str):
+        _invalid_config("severity must be one of: error, warning")
     if output_format not in {"text", "json", "sarif"}:
-        parser.error("format must be one of: text, json, sarif")
+        _invalid_config("format must be one of: text, json, sarif")
     if severity not in {"error", "warning"}:
-        parser.error("severity must be one of: error, warning")
+        _invalid_config("severity must be one of: error, warning")
 
     # Resolve an existing regular file explicitly. Non-files are passed through
     # so emlint.check() can parse raw DEM text and report input failures.
@@ -250,13 +277,20 @@ def main() -> None:
 
         by_name = {r.name: r for r in report.results}
         for name, target in configured_overrides.items():
+            if not isinstance(name, str):
+                _invalid_config(f"Unknown check {name!r} in severity_overrides.")
+            if not isinstance(target, str):
+                _invalid_config(
+                    f"Invalid override severity {target!r} for {name}; "
+                    "expected 'error' or 'warning'."
+                )
             if name not in ALL_CHECKS:
-                parser.error(
+                _invalid_config(
                     f"Unknown check {name!r} in severity_overrides. "
                     f"Available: {', '.join(ALL_CHECKS)}."
                 )
             if target not in {"error", "warning"}:
-                parser.error(
+                _invalid_config(
                     f"Invalid override severity {target!r} for {name}; "
                     "expected 'error' or 'warning'."
                 )
@@ -265,7 +299,7 @@ def main() -> None:
                     name, target, allow_downgrade=args.allow_severity_downgrade
                 )
             except ValueError as exc:
-                parser.error(str(exc))
+                _invalid_config(str(exc))
             result = by_name.get(name)
             if result is None or result.status != "verdict":
                 # A no-op override (check disabled via only/ignore, skipped by
@@ -276,7 +310,9 @@ def main() -> None:
                     file=sys.stderr,
                 )
                 continue
-            applied_overrides[name] = result.severity
+            applied_overrides.setdefault(
+                name, report.applied_overrides.get(name, result.severity)
+            )
             result.severity = target  # type: ignore[assignment]
     if applied_overrides:
         # Merge, don't replace: profile-applied overrides recorded by
@@ -285,8 +321,10 @@ def main() -> None:
         merged.update(applied_overrides)
         report.applied_overrides = merged
 
-    # Apply severity filter to the displayed output only; exit code is always
-    # based on the full report so that error-severity failures are never silently dropped.
+    # Apply severity filter to the displayed output only. With --severity error,
+    # warning-severity findings are hidden from output and do not contribute to
+    # the exit code (exit 2 is reserved for runs that actually report warnings);
+    # error-severity failures are never silently dropped.
     if severity == "error":
         from emlint.report import Report as _Report
 
@@ -316,7 +354,9 @@ def main() -> None:
 
     if report.has_errors():
         sys.exit(1)
-    elif severity != "error" and report.has_warnings():
+    elif report.has_inconclusive() or (
+        severity != "error" and report.has_warning_verdicts()
+    ):
         sys.exit(2)
     else:
         sys.exit(0)

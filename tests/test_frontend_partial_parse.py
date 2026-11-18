@@ -178,9 +178,9 @@ def test_partial_parse_is_never_a_clean_pass(monkeypatch: pytest.MonkeyPatch) ->
     assert partial.counter_example_data is not None
     assert "adaptive_metadata" in partial.message
     # The report is no longer clean: the inconclusive partial-parse result
-    # drives exit 2 (has_warnings). all_passed is exit-code neutral for
-    # non-verdict results, so the exit-2 signal lives on has_warnings.
-    assert report.has_warnings()
+    # drives exit 2 (has_inconclusive). all_passed is exit-code neutral for
+    # non-verdict results, so the exit-2 signal lives on has_inconclusive.
+    assert report.has_inconclusive()
     assert not report.has_errors()
     assert report.any_skipped
 

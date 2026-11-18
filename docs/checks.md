@@ -2,7 +2,9 @@
 
 This page describes the production checks in emlint v0.2. Each check
 returns a `PropertyResult` with a pass/fail status, severity, message, and (on
-failure) a counter-example.
+failure) a counter-example. The default battery is `DEFAULT_CHECKS`; checks
+that encode a decoder-family assumption (currently `mechanism_arity`) remain in
+`ALL_CHECKS` and are opt-in through a profile or an explicit selection.
 
 ## Production checks
 
@@ -16,14 +18,21 @@ failure) a counter-example.
 | `correctability` | Cross-mechanism relation | Syndrome-to-observable ambiguity | warning | Exact shared flattening; repetition can create conflicts |
 | `null_mechanism` | Per mechanism | Error mechanism with empty detector and observable support | warning | Template-local; repetition preserves emptiness |
 | `high_probability_mechanisms` | Per mechanism | Mechanism probability above threshold (default 0.3) | warning | Template-local; probabilities are not shifted |
+| `mechanism_arity` | Per mechanism | Mechanism whose widest `^` component exceeds `max_check_weight` raw detector targets (default 2) | warning (opt-in; `graphlike` profile or `--check mechanism_arity`) | Uses flattened model; arity is shift-invariant |
+| `hook_errors` | Per mechanism | Local mechanism spanning too many measurement rounds | warning | Repeat-local optimization; skipped when no coords, inconclusive when coverage too partial |
+| `temporal_span` | Per mechanism | Bulk mechanism with excessive temporal span | warning | Repeat-local optimization; skipped when no coords, inconclusive when coverage too partial; 2D coords assume the last axis is time |
+| `gauge_detectors` | Per mechanism | Mechanism with probability ≈ 0.5 and no logical observable flip (gauge detector event) | warning | Uses flattened model; shift-invariant |
+| `linear_independence` | Cross-scope GF(2) | Dependent observable rows / detector redundancy mismatch | warning | Uses flattened model |
 | `connectivity` | Global graph | Disconnected detector-mechanism Tanner graph components | error or warning (profile-scoped) | Uses flattened model; repeat expansion is global |
 | `boundary_symmetry` | Global graph | Imbalanced per-observable distance lower bounds | warning | Uses flattened model; repeat expansion is global |
 
 ## Report disclosures
 
 A passing battery is not by itself a statement that a DEM was audited. The
-report layer discloses the two cases where it was not, and neither disclosure
-carries a severity or changes an exit code:
+report layer discloses the three cases where it was not. `[partial-parse]`
+and `[vacuous]` are exit-neutral; an `inconclusive` result (surfaced under
+`[partial]`) contributes to exit code 2 even under `--severity error`, so
+incompleteness is never silent:
 
 | Disclosure | Meaning |
 |---|---|
@@ -120,7 +129,81 @@ decomposed or multi-component models.
 ### `boundary_symmetry`
 
 Checks that per-observable distance lower bounds are balanced. Requires at
-least two logical observables; skipped otherwise. Warning severity.
+least two logical observables; skipped otherwise. When any declared
+observable's distance lower bound cannot be determined (`None`), the check
+returns `inconclusive` rather than certifying balance on the remaining subset.
+Warning severity.
+
+### `high_probability_mechanisms`
+
+Flags error mechanisms whose probability exceeds a configurable threshold
+(default `0.3`). High probabilities can indicate a mis-scaled noise model or an
+unpruned combined fault; the check is warning-level because conditioned or
+adversarial models may intentionally use large probabilities.
+
+### `mechanism_arity`
+
+Flags mechanisms whose widest `^`-decomposed component exceeds
+`max_check_weight` raw detector targets (default `2`). Enabled via the
+`graphlike` profile or explicit `--check mechanism_arity` / `--only
+mechanism_arity` selection, and excluded from `DEFAULT_CHECKS` because it
+encodes a graphlike-decoder assumption. Warning severity.
+
+### `hook_errors`
+
+Flags spatially local mechanisms (`2 <= |det(m)| <= max_weight`, with all
+endpoint coordinates present and pairwise spatial distance at most
+`max_spatial_distance`) whose temporal span exceeds `max_span` measurement
+rounds (default `1`). Skipped when no detector coordinates are declared;
+inconclusive when coordinate dimensions are inconsistent or coverage is too
+partial. Warning severity.
+
+### `temporal_span`
+
+Flags bulk mechanisms (`|det(m)| > max_weight`) whose temporal span exceeds
+`max_span` measurement rounds. Uses the same coordinate-gating rules as
+`hook_errors`. Warning severity.
+
+### `gauge_detectors`
+
+Flags mechanisms with non-empty detector support, probability near `0.5`
+(`|p - 0.5| <= tol`), and no logical observable flip. This is a structural
+warning heuristic for a gauge-like DEM signature (random detector-only events
+that carry no error information); whether it represents an intentional
+subsystem-code gauge degree of freedom or a stabilizer-code construction bug
+depends on caller-supplied code context. Warning severity.
+
+### `linear_independence`
+
+Checks two GF(2) rank properties over the flattened model: (1) whether declared
+observable incidence rows are linearly independent (warning when rank is below
+the declared observable count, unless `allow_dependent_observables=True`), and
+(2) when `expected_redundancy` is supplied, whether detector-row redundancy
+matches the declared code-family expectation.
+
+## Experimental checks (not in default battery)
+
+| Check | Scope | Detects | Severity |
+|---|---|---|---|
+| `distance` | Global (DEM-level combinations) | Minimum-weight detector-free logical error; graph bound or bounded combinatorial search | warning |
+| `detector_degree` | Global graph | Detector degree above an absolute or median-relative threshold | warning |
+| `observable_detector_coupling` | Global | Asymmetric observable participation (gated only when `max_ratio` is supplied) | warning |
+| `undetectable_combination_ambiguity` | Template-local (DEM combinations) | Distinct undetectable combinations implying different logical outcomes | warning |
+| `cardinality_imbalance` | Template-local | Non-uniform mechanism-arity distribution (Gini/CV) | warning |
+| `syndrome_observable_fragmentation` | Template-local | Detectors reached by mechanisms with conflicting observable sets | warning |
+| `independent_event_form` | Template-local | Mechanisms outside independent-Bernoulli event form (`^` components sharing a detector, or repeated target labels) — consumer-compatibility advisory for samplers that assume one independent Bernoulli event per component | warning |
+| `decomposed_hyperedge_consistency` | Template-local | ``^``-decomposed mechanisms whose component XOR does not reproduce the merged detector/observable signature (parity inconsistency) | warning |
+| `inferred_mechanism_provenance` | Template-local | Decomposed (likely inferred/augmented) mechanisms whose model lacks consistent provenance: labelled elementary/undecomposed, or transformed provenance without a `transformation_note` | warning |
+| `inferred_mechanism_detector_support` | Template-local | Inferred mechanisms referencing detectors/observables the model does not declare | warning |
+| `coordinate_completeness` | Template-local | Detectors missing coordinates when coordinates are partially declared, or mixed coordinate widths | warning |
+| `coordinate_dimension_consistency` | Template-local | Declared detector coordinate tuples with inconsistent widths | warning |
+| `fault_location_provenance` | Template-local | Undocumented or transformed fault-location provenance | warning |
+| `circuit_conversion_provenance` | Template-local | Partial or undocumented circuit-generation / DEM-conversion provenance | warning |
+| `detector_index_continuity` | Template-local | Gaps in the detector index space | warning |
+| `rate_consistency` | Template-local | Implied code rate outside caller-supplied bounds | warning |
+| `aggregate_noise_load` | Template-local | Detector-level XOR-folded noise load above a caller-supplied threshold | warning |
+
+These live in `experimental/checks.py` and are not part of `ALL_CHECKS`. `bounded_risk_profile` is a diagnostic helper, not a check.
 
 ## Repeat-aware evaluation boundaries
 
@@ -148,15 +231,6 @@ The production checks do not all admit the same repeat optimization:
 | `duplicates` | cross-mechanism relation | yes (repetition can create signature collisions) | n/a (cross-scope) | exact shared flattening | PROVEN from definitions | `tests/test_check_oracles.py`, `tests/test_repeat_optimization.py` |
 | `correctability` | cross-mechanism relation | yes (repetition can create syndrome conflicts) | n/a (cross-scope) | exact shared flattening | PROVEN from definitions | `tests/test_check_oracles.py`, `tests/test_repeat_optimization.py` |
 | `null_mechanism` | per mechanism | no (empty support is shift-invariant) | yes | template-local | PROVEN from definitions | `tests/test_check_oracles.py`, `tests/test_repeat_optimization.py` |
-
-**Benchmark result** (a repeat-aware contract field per
-`notes/design/THEORY_VS_FEATURE_PRIORITIES.md` §3): none is recorded per check
-as of v0.2.3 — no per-check benchmark run exists, and this table claims no
-repeat-count complexity. The evaluation-strategy claims are pinned behaviorally
-instead: verdict equivalence against the flattened oracle in
-`tests/test_check_oracles.py` and `tests/test_repeat_optimization.py`, and no
-repeat-body expansion for the template-local checks
-(`tests/test_check_null_mechanism.py` runs a 100,000-iteration repeat).
 
 ## Reading counter-examples
 
@@ -186,16 +260,25 @@ possibility, never a verdict about the root cause.
 | `sensitivity` | `detectors` | `list[int]` |
 | `observable_coverage` | `observables` | `list[int]` |
 | `probability_bounds` | `mechanisms`, `instance_count` | `list[str]`, `int` |
-| `duplicates` | `mechanisms`, `signature_count`, `location_count` | `list[str]`, `int`, `int` |
-| `correctability` | `conflicts`, `total_conflicts`, `witnesses_truncated` | `list[object]`, `int`, `bool` |
+| `duplicates` | `mechanisms`, `signature_count`, `location_count`, `mixed_group_count`, `skipped_all_decomposed_count`, `scope_note`, `repeated_target_mechanisms`, `groups` | `list[str]`, `int`, `int`, `int`, `int`, `str`, `list[str]`, `list[object]` |
+| `correctability` | `conflicts`, `total_conflicts`, `mixed_conflict_count`, `witnesses_truncated` | `list[object]`, `int`, `int`, `bool` |
 | `null_mechanism` | `mechanisms`, `instance_count` | `list[str]`, `int` |
+| `high_probability_mechanisms` | `mechanisms`, `instance_count`, `threshold`, `effective_threshold`, `allow_erasure` | `list[str]`, `int`, `float`, `float`, `bool` |
+| `mechanism_arity` | `mechanisms`, `max_arity`, `max_folded_arity`, `hyperedge_count`, `offending_detector_sets`, `offending_components`, `offending_component_target_counts`, `affected_observables`, `arity_histogram` | `list[str]`, `int`, `int`, `int`, `list[list[int]]`, `list[list[list[int]]]`, `list[list[int]]`, `list[int]`, `dict[str, int]` (JSON object with string keys) |
+| `hook_errors` | `mechanisms`, `examined`, `unexamined`, `max_weight` | `list[str]`, `int`, `int`, `int` |
+| `temporal_span` | `mechanisms`, `examined`, `unexamined` | `list[str]`, `int`, `int` |
+| `gauge_detectors` | `mechanisms` | `list[str]` |
+| `linear_independence` | `observable_rank`, `declared_observables`, `dependent_observables` (observable-deficiency failure) or `redundancy`, `expected_redundancy`, `detector_rank`, `declared_detectors`, `direction`, `delta` (redundancy mismatch) | `int`, `int`, `list[{"observable": int, "equals": list[int]}]` or `int`, `int`, `int`, `int`, `str`, `int` |
+| `connectivity` | `components` | `list[list[int]]` |
+| `boundary_symmetry` | `distances`, `imbalance`, `max_imbalance` | `dict[int, int]`, `int`, `int` |
 
 `mechanisms` entries are rendered instruction strings of the form
 `error(p) D<i>… L<j>…`, with the target list empty when the mechanism has none
 (a `null_mechanism` entry is the bare instruction `error(p)`). Each
 `correctability` entry in `conflicts` is an object
-with `syndrome` (`list[int]`), `observable_sets` (`list[list[int]]`), and
-`witnesses` (`list[object]` with `mechanism: str` and `iteration: list[int]`).
+with `syndrome` (`list[int]`), `observable_sets` (`list[list[int]]`),
+`witnesses` (`list[object]` with `mechanism: str` and `iteration: list[int]`),
+and `mixed_decomposition` (`bool`).
 
 The `duplicates` failure message is context-sensitive: declare
 `--context dem_assembly=concatenated` (or `monolithic`) to replace the default

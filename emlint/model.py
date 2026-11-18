@@ -124,9 +124,70 @@ class ErrorModel:
     # Empty for DEMs that omit coordinates.
     detector_coords: dict[int, tuple[float, ...]] = field(default_factory=dict)
     unknown_instructions: list[str] = field(default_factory=list)
+    # Provenance: number of logical observables the source declared, when that
+    # count is known independently of the DEM text (e.g. from a circuit or
+    # corpus metadata). None when unknown, in which case `observables` is the
+    # full declared set. Used to close the single-observable blind spot where a
+    # dropped last-referencer makes `stim` report zero observables and the
+    # coverage check would otherwise pass vacuously.
+    expected_observables: int | None = None
+    # Exact source-declared detector IDs, when known. Sparse labels are allowed;
+    # when set, these (plus detectors with coordinates) are the detector set that
+    # checks such as ``sensitivity`` evaluate, instead of Stim's inferred range.
+    expected_detector_ids: frozenset[int] | None = None
+    fault_provenance: str | None = None
+    transformation_note: str | None = None
+    # Provenance for the circuit-generation / DEM-conversion path, when the DEM
+    # was produced from (or checked against) a circuit. Records where the source
+    # circuit came from, which tool converted it to a DEM, and that tool's
+    # version, so a faulty upstream conversion (e.g. stimcirq) cannot be
+    # mistaken for a DEM defect. None when unknown.
+    circuit_generation_path: str | None = None
+    circuit_converter: str | None = None
+    circuit_converter_version: str | None = None
 
     def _validate_tree(self) -> None:
         """Validate the repeat tree before any traversal can silently skip data."""
+        if self.expected_observables is not None:
+            if isinstance(self.expected_observables, bool) or not isinstance(
+                self.expected_observables, int
+            ):
+                raise TypeError("expected_observables must be an integer or None")
+            if self.expected_observables < 0:
+                raise ValueError("expected_observables must be non-negative")
+        if self.expected_detector_ids is not None:
+            if not isinstance(self.expected_detector_ids, frozenset):
+                raise TypeError("expected_detector_ids must be a frozenset or None")
+            _validate_ids(self.expected_detector_ids, "expected detector")
+        if self.fault_provenance is not None:
+            if not isinstance(self.fault_provenance, str):
+                raise TypeError("fault_provenance must be a string or None")
+            if self.fault_provenance not in {
+                "elementary",
+                "undecomposed",
+                "graphlike",
+                "decomposed",
+                "transformed",
+                "unknown",
+            }:
+                raise ValueError(
+                    "fault_provenance must be one of elementary, undecomposed, "
+                    "graphlike, decomposed, transformed, unknown, or None"
+                )
+        if self.transformation_note is not None and not isinstance(
+            self.transformation_note, str
+        ):
+            raise TypeError("transformation_note must be a string or None")
+        for _field in (
+            "circuit_generation_path",
+            "circuit_converter",
+            "circuit_converter_version",
+        ):
+            _value = getattr(self, _field)
+            if _value is not None and not isinstance(_value, str):
+                raise TypeError(f"{_field} must be a string or None")
+            if isinstance(_value, str) and not _value.strip():
+                raise ValueError(f"{_field} must be a non-empty string or None")
         _validate_ids(self.detectors, "model detector")
         _validate_ids(self.observables, "model observable")
 

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "emlint"
-version = "0.2.4"
-description = "A static linter for Stim Detector Error Models (DEMs)"
+version = "0.2.5"
+description = "A static analysis tool for quantum error correction"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
@@ -38,13 +38,6 @@ dependencies = [
     "tomli >= 2.0; python_version < '3.11'",
 ]
 
-[project.urls]
-Homepage = "https://github.com/MathysRennela/emlint"
-Documentation = "https://mathysrennela.github.io/emlint/"
-Repository = "https://github.com/MathysRennela/emlint"
-Changelog = "https://github.com/MathysRennela/emlint/blob/main/CHANGELOG.md"
-Issues = "https://github.com/MathysRennela/emlint/issues"
-
 [project.optional-dependencies]
 dev = ["pytest", "hypothesis", "black", "pytest-cov", "mutmut", "mkdocs-material"]
 benchmark = ["pytest", "hypothesis", "qldpc"]
@@ -52,7 +45,13 @@ demo = ["jupytext", "nbmake", "ipykernel"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["tests"]
+# "." puts the repo root on sys.path so the `pytest` console script can import
+# the `experimental` package (not packaged; previously only `python -m pytest`
+# worked, via cwd insertion).
+pythonpath = ["tests", "."]
+markers = [
+    "slow: long-running tests (corpus sweeps, fuzzing, subprocess regeneration); deselect with -m 'not slow'",
+]
 
 [tool.ty.src]
 exclude = ["experimental/**", "examples/**", "papers/**", "notes/**", "benchmarks/**", "tools/**", "tests/**", "demos/**", "presentations/**", "mutants/**"]

@@ -22,6 +22,9 @@ failure, not a lint finding.
 --only NAME[,NAME...]
 --ignore NAME[,NAME...]
 --severity error|warning
+--allow-severity-downgrade
+--profile NAME
+--context KEY=VALUE
 --version
 --help
 ```
@@ -36,26 +39,44 @@ failure, not a lint finding.
   alias for `--only`. Available production checks are listed in [the check
   catalog](checks.md).
 - `--only` runs only the named checks, and `--ignore` removes named checks from
-  the selected set. Both accept comma-separated names.
-- `--severity error` hides warning findings from output. It does not change the
+  the selected set. Both accept comma-separated names. Passing `--ignore ""`
+  explicitly clears any `ignore` list configured in `pyproject.toml`.
+- `--severity error` hides warning verdicts from output. It does not change the
   underlying checks or suppress error-severity failures. If the selected report
-  contains warnings but no errors, the CLI exits `0` because warnings were
-  explicitly excluded from the requested severity.
+  contains only warning verdicts and no errors or inconclusive checks, the CLI
+  exits `0`; any `inconclusive` result still surfaces and drives exit code `2`
+  so incompleteness is never masked.
 - `--severity warning` includes both warning and error findings.
+- `--allow-severity-downgrade` permits `severity_overrides` in `pyproject.toml`
+  to downgrade deterministic (`error`) checks to `warning`. Off by default.
 - `--profile NAME` selects a named profile from the registry
-  (`strict-dem`, `graphlike-decoder`, `surface-code-circuit`,
+  (`strict-dem`, `graphlike`, `surface-code-circuit`,
   `subsystem-code`). A profile restricts the battery to its enabled checks and
   demands context: checks whose required context is missing are reported as
-  explicit `[skipped]` results, never silently omitted. Profile selection never
-  alters the 0/1/2 exit-code contract.
+  explicit `[inconclusive]` (for deterministic checks, contributing to exit `2`)
+  or `[skipped]` (for warning checks, exit-neutral) results, never silently
+  omitted.
 - `--context KEY=VALUE` supplies applicability metadata (repeatable), e.g.
   `--context circuit_role=memory --context complete_syndrome=true`. Values
   `true`/`false` are parsed as booleans; everything else stays a string.
   Declaring any context opts the run into applicability enforcement: checks
   whose required context is absent or whose declared circuit role is outside
   their domain (e.g. `detectability` on a post-selected verification) produce
-  explicit skipped results instead of verdicts. Without declared context every
-  check runs as before.
+  explicit `skipped` or `inconclusive` results instead of verdicts. Without
+  declared context every check runs as before.
+
+  Additional context keys introduced in v0.2.5:
+  - `expected_observables=N` — declared logical-observable count; used by
+    `observable_coverage` to catch the single-observable blind spot even when
+    Stim reports `num_observables = 0`.
+  - `expected_detector_ids=ID[,ID,...]` — declared detector-ID set; used by
+    `sensitivity` instead of an implied `0..max` range, so sparse detector
+    IDs do not create phantom dead detectors.
+  - `fault_provenance=elementary|transformed|...` and `transformation_note=...`
+    — fault-location provenance metadata.
+  - `circuit_generation_path=...`, `circuit_converter=...`, and
+    `circuit_converter_version=...` — upstream circuit-to-DEM conversion
+    provenance metadata.
 
 ### Project-level settings
 
@@ -71,9 +92,9 @@ severity = "error"
 profile = "strict-dem"
 
 [tool.emlint.severity_overrides]
-# Downgrade a deterministic check (allowed direction); heuristic checks such
-# as `duplicates` cannot be upgraded to error.
-correctability = "warning"
+# Downgrade a deterministic check (requires --allow-severity-downgrade on the CLI);
+# heuristic checks such as `duplicates` cannot be upgraded to error.
+observable_coverage = "warning"
 
 [tool.emlint.context]
 circuit_role = "memory"
@@ -93,8 +114,8 @@ configurations.
 |---:|---|
 | `0` | All selected checks passed. |
 | `1` | At least one error-severity check failed. |
-| `2` | Warning findings occurred, with no error-severity failures. |
-| `3` | emlint could not read or parse the input. |
+| `2` | Warning findings or `inconclusive` results occurred, with no error-severity failures. |
+| `3` | emlint could not read or parse the input, or configuration is invalid. |
 
 Exit code `3` is intentionally distinct from warning-only exit code `2`, so a
 CI job cannot mistake an input failure for a non-blocking lint warning.

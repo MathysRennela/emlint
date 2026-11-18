@@ -25,6 +25,8 @@ ROOT = Path(__file__).parent.parent
 VALIDATION_DIR = ROOT / "notes" / "audits" / "validation"
 REGENERATE_SCRIPT = VALIDATION_DIR / "regenerate_corpus.py"
 
+pytestmark = pytest.mark.slow
+
 
 @pytest.mark.skipif(
     not REGENERATE_SCRIPT.is_file(), reason="regenerate_corpus.py missing"

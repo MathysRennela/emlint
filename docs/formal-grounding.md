@@ -93,6 +93,102 @@ This is not a general code-distance theorem. It does not analyze combinations
 of co-occurring mechanisms or prove that a decoder succeeds on every physical
 fault pattern.
 
+### Null mechanism
+
+```text
+∀m, det(m) = ∅ ∧ obs(m) = ∅  →  m is a no-op
+```
+
+A mechanism with empty detector and observable support contributes nothing to
+any syndrome or logical flip. It is a provable no-op; the check is
+warning-level because a hand-written DEM may carry an intentional no-op line.
+
+### High-probability mechanisms
+
+```text
+∀m, p(m) ≤ threshold (default 0.3)
+```
+
+Flags mechanisms whose probability exceeds the configured threshold. Advisory:
+high probabilities can be intentional for conditioned or adversarial models.
+
+### Mechanism arity
+
+```text
+∀m, max_component_arity(m) ≤ max_check_weight (default 2)
+```
+
+For a `^`-decomposed mechanism, no component may have more raw detector
+targets than the decoder weight limit. Uses the flattened model.
+
+### Hook errors
+
+```text
+∀m with 2 ≤ |det(m)| ≤ max_weight, full endpoint coords, and pairwise d_spatial(m) ≤ max_spatial_distance:
+  max_round(m) − min_round(m) ≤ max_span
+```
+
+Warning heuristic: spatially local mechanisms (few detectors, all endpoints
+carrying coordinates, and every pair of endpoints within
+`max_spatial_distance`) should not span more than `max_span` measurement
+rounds. Mechanisms lacking endpoint coordinates or exceeding
+`max_spatial_distance` are outside the heuristic's local scope and are not
+evaluated. Requires detector coordinates with a consistent round axis; skipped
+without coordinates, inconclusive when dimensions are inconsistent or coverage
+is too partial.
+
+### Temporal span
+
+```text
+∀m with |det(m)| > max_weight, max_round(m) − min_round(m) ≤ max_span
+```
+
+Bulk mechanisms must not span more measurement rounds than `max_span`. Same
+coordinate requirements as `hook_errors`.
+
+### Gauge detectors
+
+```text
+∀m, ¬(|p(m) − 0.5| ≤ tol ∧ obs(m) = ∅ ∧ det(m) ≠ ∅)
+```
+
+Warning heuristic for a gauge-like DEM signature: a mechanism with non-empty
+detector support, probability near `0.5`, and no logical observable flip fires
+randomly every shot and carries no error information. Whether this signature is
+an intentional subsystem-code gauge degree of freedom or a stabilizer-code
+construction bug depends on caller-supplied code context; DEM text alone does
+not establish physical gauge semantics.
+
+### Linear independence
+
+```text
+rank_GF2({obs(m) rows}) = |O|   (observable independence)
+|D| − rank_GF2({det(m) rows}) = expected_redundancy   (detector redundancy)
+```
+
+Observable rows must be independent over GF(2); detector redundancy must match
+the declared family expectation. Warning on observable deficiency (demoted from
+error in v0.2.5 because dependent observables are legitimate in degenerate
+codes); warning or error on redundancy mismatch depending on profile.
+
+### Connectivity
+
+```text
+The detector–mechanism Tanner graph has exactly one connected component
+```
+
+A disconnected graph means some detectors can never contribute to correcting a
+logical error. Severity is profile-scoped.
+
+### Boundary symmetry
+
+```text
+max_observable(distance lower bound) − min_observable(distance lower bound) ≤ max_imbalance
+```
+
+Per-observable distance lower bounds must be balanced. Requires at least two
+logical observables; skipped otherwise.
+
 ## Counter-example index convention
 
 When a check names a detector (`D17`), a mechanism, or an observable (`L0`), the

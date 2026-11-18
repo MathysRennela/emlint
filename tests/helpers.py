@@ -6,10 +6,15 @@ Import these directly in test files:
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from typing import Literal, Protocol, cast
 
 from emlint.model import ErrorMechanism, ErrorModel
 from emlint.report import PropertyResult
+
+REPO_ROOT = Path(__file__).parents[1]
+CORPUS_DIR = REPO_ROOT / "notes" / "audits" / "validation" / "raw" / "dems"
 
 
 class FailedResult(Protocol):

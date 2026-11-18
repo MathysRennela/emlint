@@ -106,6 +106,48 @@ def test_exit_2_on_warning_only_failure(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_default_battery_omits_opt_in_mechanism_arity(tmp_path):
+    dem_file = tmp_path / "hyperedge.dem"
+    dem_file.write_text("error(0.1) D0 D1 D2\ndetector D0\ndetector D1\ndetector D2\n")
+
+    default = _run(["check", str(dem_file), "--format", "json"])
+    default_names = {r["name"] for r in json.loads(default.stdout)["results"]}
+    assert "mechanism_arity" not in default_names
+
+    explicit = _run(
+        [
+            "check",
+            str(dem_file),
+            "--check",
+            "mechanism_arity",
+            "--format",
+            "json",
+        ]
+    )
+    explicit_data = json.loads(explicit.stdout)
+    assert explicit_data["results"][0]["name"] == "mechanism_arity"
+    assert explicit.returncode == 2
+
+
+def test_graphlike_profile_includes_opt_in_mechanism_arity(tmp_path):
+    dem_file = tmp_path / "hyperedge.dem"
+    dem_file.write_text("error(0.1) D0 D1 D2\ndetector D0\ndetector D1\ndetector D2\n")
+
+    result = _run(
+        [
+            "check",
+            str(dem_file),
+            "--profile",
+            "graphlike",
+            "--format",
+            "json",
+        ]
+    )
+
+    names = {r["name"] for r in json.loads(result.stdout)["results"]}
+    assert "mechanism_arity" in names
+
+
 def test_text_format_is_default(tmp_path):
     dem_file = tmp_path / "ok.dem"
     dem_file.write_text(PASSING_DEM)
@@ -261,7 +303,9 @@ def test_raw_dem_string_input():
 def test_valid_mixed_coordinate_dem_is_linted():
     dem = "detector(1, 2) D0\ndetector(3, 4, 5) D1\nerror(0.01) D0 D1 L0"
     result = _run(["check", dem])
-    assert result.returncode == 0
+    # Mixed coordinate dimensions make hook_errors/temporal_span inconclusive,
+    # which surfaces as exit code 2 (warnings/inconclusive), not a crash.
+    assert result.returncode == 2
     assert "Detectors" in result.stdout
 
 
@@ -291,8 +335,11 @@ def test_severity_error_suppresses_warnings(tmp_path):
     result = _run(["check", str(dem_file), "--format", "json", "--severity", "error"])
     assert result.returncode == 0
     data = json.loads(result.stdout)
-    # No warning-severity results in output
-    assert all(r["severity"] == "error" for r in data["results"])
+    # No warning-severity *verdicts* in output; non-verdict (skipped/inconclusive)
+    # results may remain because incompleteness must never be silent.
+    assert all(
+        r["severity"] == "error" or r["status"] != "verdict" for r in data["results"]
+    )
 
 
 def test_severity_warning_only_exits_2_by_default(tmp_path):
@@ -426,10 +473,10 @@ def test_profile_severity_overrides_applied_via_cli(tmp_path):
     """Profile-declared severity overrides apply on the CLI path."""
     from emlint.profiles import PROFILES
 
-    # Build a one-off profile-like assertion using an existing profile with a
-    # context requirement: graphlike-decoder demands `decoder` for every check.
-    profile = PROFILES["graphlike-decoder"]
-    assert any(name == "*" for name, _ in profile.context_requirements)
+    # The graphlike profile no longer demands a `decoder` context field: arity
+    # applicability is encoded by profile membership, not a per-check argument.
+    profile = PROFILES["graphlike"]
+    assert not any(name == "*" for name, _ in profile.context_requirements)
     dem_file = tmp_path / "ok.dem"
     dem_file.write_text(PASSING_DEM)
     result = _run(
@@ -439,18 +486,22 @@ def test_profile_severity_overrides_applied_via_cli(tmp_path):
             "--format",
             "json",
             "--profile",
-            "graphlike-decoder",
+            "graphlike",
         ]
     )
     data = json.loads(result.stdout)
-    # Every check is a non-verdict for missing `decoder` context: error-severity
-    # checks surface as inconclusive (exit 2), warning-severity ones as skipped.
+    # No decoder context is demanded; detectability still needs its own
+    # complete_syndrome context, so it surfaces as inconclusive.
+    # linear_independence is allow-listed but has no declared family
+    # expectation on this DEM, so it reports skipped (not a context skip).
     assert data["results"]
-    assert all(r["status"] in {"inconclusive", "skipped"} for r in data["results"])
     assert all(
-        r["status"] == "inconclusive"
+        r["status"] != "skipped" or r["name"] == "linear_independence"
         for r in data["results"]
-        if r["name"] in {"detectability", "observable_coverage", "probability_bounds"}
+    )
+    assert (
+        next(r for r in data["results"] if r["name"] == "detectability")["status"]
+        == "inconclusive"
     )
 
 
@@ -480,6 +531,18 @@ def test_filtered_output_preserves_unknown_instructions(
 # ---------------------------------------------------------------------------
 
 
+def test_cli_rejects_non_table_top_level_tool(tmp_path):
+    """[tool] itself must be a TOML table and exit with stable code 3 (IFACE-01)."""
+    (tmp_path / "pyproject.toml").write_text("tool = 'not-a-table'\n")
+    dem_file = tmp_path / "ok.dem"
+    dem_file.write_text(PASSING_DEM)
+    result = _run_with_cwd(tmp_path, ["check", str(dem_file)])
+    assert result.returncode == 3
+    assert "Invalid project configuration" in result.stderr
+    assert "[tool] must be a TOML table" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
 def test_cli_rejects_non_table_tool_emlint(tmp_path):
     """[tool.emlint] must be a TOML table (catches the uncovered TypeError)."""
     # foo=1 is a valid table; to force the error we need a non-table value.
@@ -487,8 +550,22 @@ def test_cli_rejects_non_table_tool_emlint(tmp_path):
     dem_file = tmp_path / "ok.dem"
     dem_file.write_text(PASSING_DEM)
     result = _run_with_cwd(tmp_path, ["check", str(dem_file)])
-    assert result.returncode != 0
+    assert result.returncode == 3
     assert "Invalid project configuration" in result.stderr
+
+
+def test_cli_empty_ignore_overrides_project_ignore(tmp_path):
+    """An explicit --ignore '' must clear project-configured ignore list (IFACE-02)."""
+    (tmp_path / "pyproject.toml").write_text("[tool.emlint]\nignore = ['duplicates']\n")
+    dem_file = tmp_path / "warn.dem"
+    dem_file.write_text(WARNING_DEM)
+    result = _run_with_cwd(
+        tmp_path, ["check", str(dem_file), "--format", "json", "--ignore", ""]
+    )
+    data = json.loads(result.stdout)
+    assert data["disabled_checks"] == []
+    assert any(r["name"] == "duplicates" and not r["passed"] for r in data["results"])
+    assert result.returncode == 2
 
 
 def test_cli_rejects_context_not_a_table(tmp_path):
@@ -520,6 +597,91 @@ def test_cli_rejects_invalid_context_entry(tmp_path):
     result = _run(["check", str(dem_file), "--context", "noequals"])
     assert result.returncode != 0
     assert "Invalid --context" in result.stderr
+
+
+def test_context_expected_counts_and_sparse_detector_ids(tmp_path):
+    import emlint
+    from emlint.checks import check_observable_coverage, check_sensitivity
+
+    observable_report = emlint.check(
+        "error(0.1) D0",
+        checks={"observable_coverage": check_observable_coverage},
+        context={"expected_observables": 1},
+    )
+    observable_result = observable_report.results[0]
+    assert not observable_result.passed
+    assert observable_result.counter_example_data == {"observables": [0]}
+
+    observable_dem = tmp_path / "missing_observable.dem"
+    observable_dem.write_text("error(0.1) D0\n")
+    observable_cli_result = _run(
+        [
+            "check",
+            str(observable_dem),
+            "--check",
+            "observable_coverage",
+            "--context",
+            "expected_observables=1",
+        ]
+    )
+    assert observable_cli_result.returncode == 1
+    assert "L0" in observable_cli_result.stdout
+
+    gap_dem = "error(0.1) D0\nerror(0.1) D0 D2\n"
+    assert emlint.check(gap_dem, checks={"sensitivity": check_sensitivity}).results[
+        0
+    ].counter_example_data == {"detectors": [1]}
+    assert emlint.check(
+        gap_dem,
+        checks={"sensitivity": check_sensitivity},
+        context={"expected_detector_ids": [0, 1, 2]},
+    ).results[0].counter_example_data == {"detectors": [1]}
+    assert (
+        emlint.check(
+            gap_dem,
+            checks={"sensitivity": check_sensitivity},
+            context={"expected_detector_ids": [0, 2]},
+        )
+        .results[0]
+        .passed
+    )
+
+    sparse_report = emlint.check(
+        "error(0.1) D5",
+        checks={"sensitivity": check_sensitivity},
+        context={"expected_detector_ids": [5]},
+    )
+    assert sparse_report.results[0].passed
+
+    dem_file = tmp_path / "sparse.dem"
+    dem_file.write_text("error(0.1) D5\n")
+    cli_result = _run(
+        [
+            "check",
+            str(dem_file),
+            "--check",
+            "sensitivity",
+            "--context",
+            "expected_detector_ids=5",
+        ]
+    )
+    assert cli_result.returncode == 0
+    assert "All detectors are triggered" in cli_result.stdout
+
+
+def test_fractional_expected_count_in_project_config_is_rejected(tmp_path):
+    dem_file = tmp_path / "input.dem"
+    dem_file.write_text("error(0.1) D0\n")
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.emlint.context]\nexpected_observables = 0.9\n"
+    )
+
+    result = _run_with_cwd(
+        tmp_path, ["check", str(dem_file), "--check", "observable_coverage"]
+    )
+
+    assert result.returncode == 3
+    assert "expected_observables must be a non-negative integer" in result.stderr
 
 
 def test_cli_rejects_check_and_only_together(tmp_path):

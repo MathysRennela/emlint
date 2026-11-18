@@ -603,6 +603,7 @@ def test_nested_repeat_created_correctability_conflict_has_paths() -> None:
     assert set(result.counter_example_data) == {
         "conflicts",
         "total_conflicts",
+        "mixed_conflict_count",
         "witnesses_truncated",
     }
     assert result.counter_example_data["total_conflicts"] == 1
@@ -779,9 +780,11 @@ def test_no_repeat_cross_scope_checks_use_one_unchecked_flatten(monkeypatch) -> 
 
     monkeypatch.setattr(ErrorModel, "flattened", counted)
     emlint.check("error(0.1) D0 L0\ndetector D0\n")
-    # `connectivity` (global) calls flattened once; the scope-local and
-    # cross-scope checks remain flatten-free on a repeat-free model.
-    assert calls == 1
+    # `connectivity`, `linear_independence`, and `gauge_detectors` each call
+    # flattened once; `mechanism_arity` is opt-in and not in the default
+    # battery. The scope-local and cross-scope checks remain flatten-free on a
+    # repeat-free model.
+    assert calls == 3
 
 
 def test_dispatcher_uses_one_flatten_and_isolates_custom_checks() -> None:
@@ -835,8 +838,9 @@ def test_dispatcher_flatten_counts_by_check_subset() -> None:
             before = calls
             emlint.check(source, checks=checks)
             # Scope-local and cross-scope checks stay flatten-free; the promoted
-            # global `connectivity` check flattens once on the full battery.
-            expected = 1 if checks is emlint.ALL_CHECKS else 0
+            # global `connectivity`, `mechanism_arity`, `linear_independence`,
+            # and `gauge_detectors` checks each flatten once on the full battery.
+            expected = 4 if checks is emlint.ALL_CHECKS else 0
             assert calls - before == expected
     finally:
         setattr(ErrorModel, "flattened", original)

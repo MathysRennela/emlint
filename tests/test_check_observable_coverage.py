@@ -32,8 +32,8 @@ def test_vacuous_model_is_skipped():
     result = check_observable_coverage(model)
     assert not result.passed
     assert result.status == "skipped"
-    assert result.severity == "error"
-    assert result.counter_example is None
+    assert result.severity == "warning"
+    assert result.counter_example is not None
     assert "no error mechanisms" in result.message
 
 

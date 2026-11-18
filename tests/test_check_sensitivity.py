@@ -31,7 +31,7 @@ def test_vacuous_model_is_skipped():
     assert not result.passed
     assert result.status == "skipped"
     assert result.severity == "warning"
-    assert result.counter_example is None
+    assert result.counter_example is not None
     assert "no error mechanisms" in result.message
 
 

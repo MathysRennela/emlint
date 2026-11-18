@@ -73,15 +73,27 @@ class Report:
         )
 
     def has_warnings(self) -> bool:
-        # Warning-severity verdict failures, plus any inconclusive result:
-        # a deterministic check that could not emit a verdict must surface
-        # as exit 2, never a silent skip behind exit 0. A plain skip of a
-        # heuristic check is exit-neutral.
+        # Backward-compatible public predicate: warning-severity verdict
+        # failures plus inconclusive results. The CLI uses
+        # has_warning_verdicts() for display filtering under --severity error.
         return any(
             (r.status == "verdict" and not r.passed and r.severity == "warning")
             or r.status == "inconclusive"
             for r in self.results
         )
+
+    def has_warning_verdicts(self) -> bool:
+        # Warning-severity verdict failures only (excludes inconclusive).
+        # Used by the CLI under --severity error, where warnings are filtered
+        # from output and must not drive the exit code, but incompleteness
+        # (inconclusive) still must.
+        return any(
+            r.status == "verdict" and not r.passed and r.severity == "warning"
+            for r in self.results
+        )
+
+    def has_inconclusive(self) -> bool:
+        return any(r.status == "inconclusive" for r in self.results)
 
 
 # The canonical type for all check functions.
@@ -186,6 +198,7 @@ def format_json(report: Report) -> str:
         "is_vacuous": report.is_vacuous,
         "has_errors": report.has_errors(),
         "has_warnings": report.has_warnings(),
+        "has_inconclusive": report.has_inconclusive(),
         "results": [dataclasses.asdict(r) for r in report.results],
     }
     return json.dumps(data, indent=2)
@@ -241,6 +254,7 @@ def format_sarif(report: Report) -> str:
                     "applied_overrides": report.applied_overrides,
                     "unknown_instructions": report.unknown_instructions,
                     "any_skipped": report.any_skipped,
+                    "has_inconclusive": report.has_inconclusive(),
                     "is_vacuous": report.is_vacuous,
                 },
             }

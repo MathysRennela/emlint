@@ -14,7 +14,6 @@
   <a href="https://codecov.io/gh/MathysRennela/emlint"><img src="https://codecov.io/gh/MathysRennela/emlint/graph/badge.svg?branch=main" alt="Codecov"></a>
   <a href="https://github.com/MathysRennela/emlint/tree/main/docs"><img src="https://img.shields.io/badge/docs-reference-blue.svg?logo=readthedocs&logoColor=white" alt="Documentation"></a>
   <a href="https://github.com/MathysRennela/emlint/blob/main/LICENSE"><img src="https://img.shields.io/github/license/MathysRennela/emlint.svg" alt="License"></a>
-  <a href="https://github.com/MathysRennela/emlint/blob/main/CODE_OF_CONDUCT.md"><img src="https://img.shields.io/badge/Contributor%20Covenant-2.1-4baaaa.svg" alt="Contributor Covenant"></a>
   <a href="https://unitary.foundation"><img src="https://img.shields.io/badge/Supported%20By-Unitary%20Foundation-FFFF00.svg" alt="Supported By Unitary Foundation"></a>
   <a href="http://discord.unitary.foundation"><img src="https://img.shields.io/badge/dynamic/json?color=orange&label=Discord&query=approximate_presence_count&suffix=%20online.&url=https%3A%2F%2Fdiscord.com%2Fapi%2Finvites%2FJqVGmpkP96%3Fwith_counts%3Dtrue" alt="Discord"></a>
   <a href="https://pepy.tech/project/emlint"><img src="https://static.pepy.tech/badge/emlint" alt="Downloads"></a>
@@ -24,6 +23,10 @@
 
 emlint is a static linter for [Stim](https://github.com/quantumlib/Stim)
 Detector Error Models (DEMs). It finds structural problems before simulation.
+
+> Note: emlint's check battery is currently in an experimental phase. 
+> Checks are only promoted from the experimental check battery after thorough benchmarking.
+> Please reach out if you want to have access to the dev-only version.
 
 ## Why emlint?
 
@@ -49,6 +52,8 @@ $ emlint check examples/buggy.dem
 Detectors: 24  Observables: 1  Error mechanisms: 31
 DEM-only analysis: findings do not establish circuit semantic correctness.
 
+  [partial] checks without a verdict (skipped/inconclusive): linear_independence, hook_errors, temporal_span
+
   ✓ detectability: All error mechanisms that flip observables also trigger detectors.
   ✗ [warning] sensitivity: 1 detector(s) are never triggered by any error mechanism.
         Counter-example: Detector(s) not triggered by any error mechanism: D17@(1,0,2)
@@ -65,6 +70,9 @@ DEM-only analysis: findings do not establish circuit semantic correctness.
   ✓ correctability: Every syndrome maps to at most one distinct set of logical observables.
   ✓ null_mechanism: No mechanism has empty detector and observable support.
   ✓ high_probability_mechanisms: All mechanism probabilities are ≤ 0.3.
+  - [skipped] linear_independence: skipped: the detector-redundancy sub-check needs a declared family expectation (expected_redundancy, e.g. k/2 for bivariate bicycle codes); a bare intolerance of detector dependence is a family assumption, not a check. Observable independence verified: rank 1 of 1.
+  ? [inconclusive] hook_errors: inconclusive: coordinate coverage too partial to audit.
+  - [skipped] temporal_span: skipped: fewer than three coordinate rounds are declared; boundary rounds cannot be separated from bulk rounds.
   ✗ [warning] connectivity: Decoding graph has 2 connected components.
         Counter-example: Component 1: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
         15, 16, 18, 19, 20, 21, 22, 23]; Component 2: [17]
@@ -141,7 +149,7 @@ print(emlint.format_text(report))
 |---|---|
 | [CLI reference](docs/cli.md) | Commands, options, output, and exit codes |
 | [Agent integration guide](docs/agent-integration.md) | Running emlint in a coding-agent fix-loop: exit-code handling, JSON contract, context declaration |
-| [Check catalog](docs/checks.md) | What the ten checks detect and how to interpret findings, plus the machine-readable output contract |
+| [Check catalog](docs/checks.md) | What the fifteen production checks detect and how to interpret findings, plus the machine-readable output contract |
 | [Debugging guide](docs/debugging.md) | Check-specific causes and investigation steps |
 | [Formal grounding](docs/formal-grounding.md) | DEM vocabulary and formal properties |
 | [v0.2 limitations](docs/limitations.md) | Scope, warnings, repeat blocks, and provisional behavior |
@@ -150,9 +158,8 @@ print(emlint.format_text(report))
 > **Note:** on DEMs produced with `decompose_errors=True`, the `duplicates`
 > check (warning) may report mechanisms that share a detector signature after
 > graphlike decomposition as "duplicates". This is expected decomposition
-> output, not a concatenation bug. The `graphlike-decoder` profile requires an
-> explicit decoder context for compatibility checks; it does not suppress this
-> warning, which can still make a correct DEM exit with code 2. Use `--ignore duplicates`
+> output, not a concatenation bug. The `graphlike` profile does not suppress
+> this warning, which can still make a correct DEM exit with code 2. Use `--ignore duplicates`
 > only when you deliberately want to skip this advisory check.
 
 ## Exit codes
@@ -225,7 +232,7 @@ If you use emlint in your work, please cite the repository:
   title        = {emlint: a static linter for Stim Detector Error Models},
   author       = {Mathys Rennela},
   year         = {2026},
-  version      = {0.2.4},
+  version      = {0.2.5},
   publisher    = {Mathys Rennela},
   url          = {https://github.com/MathysRennela/emlint},
   license      = {Apache-2.0}

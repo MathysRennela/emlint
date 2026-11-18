@@ -77,6 +77,33 @@ def test_decomposed_union_signature_conflict_detected():
     assert not result.passed
 
 
+def test_mixed_conflict_count_uses_all_conflicts_not_only_shown():
+    def mixed_pair(detector: int, observable: int):
+        decomposed = ErrorMechanism(
+            probability=0.1,
+            detectors=frozenset(),  # D cancels itself in the XOR fold
+            observables=frozenset({observable}),
+            decomposition_hints=(
+                (frozenset({detector}), frozenset({observable})),
+                (frozenset({detector}), frozenset()),
+            ),
+        )
+        return _mech(0.1, frozenset({detector})), decomposed
+
+    m0, m1 = mixed_pair(0, 0)
+    m2, m3 = mixed_pair(1, 1)
+    model = ErrorModel(
+        detectors={0, 1},
+        observables={0, 1},
+        error_mechanisms=[m0, m1, m2, m3],
+    )
+
+    result = assert_failed(check_correctability(model, max_shown=1))
+
+    assert result.counter_example_data["mixed_conflict_count"] == 2
+    assert len(result.counter_example_data["conflicts"]) == 1
+
+
 def test_same_syndrome_same_observables_three_copies_passes():
     mechs = [
         _mech(0.05, detectors=frozenset({0}), observables=frozenset({0}))
@@ -433,6 +460,65 @@ def test_total_conflicts_scales_with_repeat_multiplicity():
         syndrome_to_observables.setdefault(m.detectors, set()).add(m.observables)
     conflicting = [s for s, obs in syndrome_to_observables.items() if len(obs) > 1]
     assert len(conflicting) == 3
+
+
+def test_repeat_hint_union_collision_across_iterations_conflicts():
+    """The symbolic repeat fast path must prove its no-cross-iteration-collision
+    guarantee in the decoder-facing consumer-signature space (hint unions), not
+    on the raw XOR-folded detector sets.
+
+    Regression test for the false pass where a ``REPEAT 2`` body carries
+    ``a = error(0.1) D2 ^ D3 D4 L0`` and ``b = error(0.1) D0 D1 ^ D1 D2 L1``:
+    their raw detector sets never coincide across iterations while their
+    hint-union signatures collide at syndrome ``{D2, D3, D4}`` with
+    conflicting observables, so the multiplicity shortcut dropped the conflict
+    and the check passed (exit 0 instead of exit 2).
+    """
+    a = ErrorMechanism(
+        probability=0.1,
+        detectors=frozenset({2, 3, 4}),
+        observables=frozenset({0}),
+        decomposition_hints=(
+            (frozenset({2}), frozenset()),
+            (frozenset({3, 4}), frozenset({0})),
+        ),
+    )
+    b = ErrorMechanism(
+        probability=0.1,
+        detectors=frozenset({0, 2}),
+        observables=frozenset({1}),
+        decomposition_hints=(
+            (frozenset({0, 1}), frozenset()),
+            (frozenset({1, 2}), frozenset({1})),
+        ),
+    )
+    block = RepeatBlock(
+        body=(a, b), count=2, detector_offset_per_iteration=2, absolute_start_offset=0
+    )
+    model = ErrorModel(
+        detectors=set(range(6)), observables={0, 1}, error_mechanisms=[block]
+    )
+    result = assert_failed(check_correctability(model))
+    assert result.severity == "warning"
+    # Ground truth: a@iteration-0 and b@iteration-1 consume the same union
+    # syndrome {D2, D3, D4} while flipping {L0} vs {L1}.
+    syndromes = [c["syndrome"] for c in result.counter_example_data["conflicts"]]
+    assert [2, 3, 4] in syndromes
+    # Ground truth from full expansion: the same cross-iteration collision in
+    # the union view (component detector sets merged, like sinter consumes).
+    flattened = model.flattened()
+    union_over_observables: dict = {}
+    for m in flattened:
+        union_dets = (
+            frozenset().union(
+                *((cdets or frozenset()) for cdets, _cobs in m.decomposition_hints)
+            )
+            if m.decomposition_hints
+            else m.detectors
+        )
+        union_over_observables.setdefault(union_dets, set()).add(m.observables)
+    conflicting = [d for d, obs in union_over_observables.items() if len(obs) > 1]
+    assert frozenset({2, 3, 4}) in conflicting
 
 
 # ---------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-""" "
+"""
 Property checks for detector error models.
 
 All checks must be pure functions that take an ErrorModel and return a PropertyResult.
@@ -16,7 +16,7 @@ from bisect import bisect_right
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterator
 
 from emlint.model import (
     ErrorMechanism,
@@ -29,6 +29,47 @@ from emlint.model import (
 from emlint.report import CheckFn, PropertyResult
 
 _MAX_SHOWN = 10  # max counter-examples shown in truncated lists
+
+
+def _invalid_max_shown_result(name: str, max_shown: object) -> PropertyResult:
+    return PropertyResult(
+        name=name,
+        passed=False,
+        severity="warning",
+        status="skipped",
+        message=f"skipped: max_shown must be a positive integer (got {max_shown!r}).",
+        counter_example=f"invalid max_shown: {max_shown!r}",
+        counter_example_data={"max_shown": max_shown},
+    )
+
+
+_MAX_EXPECTED_OBSERVABLES = 100_000  # budget cap for declared observable counts
+
+
+def _declared_detector_ids(
+    model: ErrorModel,
+    mechanisms: Iterable[ErrorMechanism] | None = None,
+) -> set[int]:
+    """Return the authoritative detector universe for a check.
+
+    When ``expected_detector_ids`` is declared it replaces Stim's inferred
+    ``0..num_detectors-1`` range, so sparse detector labels do not create
+    phantom obligations. Referenced detector IDs and coordinate-bearing IDs are
+    always unioned in: an incomplete declared set must not be able to hide a
+    detector that the DEM actually uses (soundness floor).
+    """
+    expected = getattr(model, "expected_detector_ids", None)
+    if expected is None:
+        base = set(model.detectors)
+    else:
+        base = set(expected)
+    if mechanisms is None:
+        mechanisms = model.flattened()
+    return (
+        base
+        | set(model.detector_coords)
+        | {detector for mech in mechanisms for detector in mech.detectors}
+    )
 
 
 @dataclass(frozen=True)
@@ -92,8 +133,10 @@ def _decomposition_structure(mechanism: ErrorMechanism) -> tuple:
     if not mechanism.decomposition_hints:
         return ("plain",)
     components = tuple(
-        (tuple(sorted(cdets)), tuple(sorted(cobs)))
-        for cdets, cobs in mechanism.decomposition_hints
+        sorted(
+            (tuple(sorted(cdets)), tuple(sorted(cobs)))
+            for cdets, cobs in mechanism.decomposition_hints
+        )
     )
     return ("decomposed", components)
 
@@ -211,11 +254,18 @@ def _symbolic_cross_scope_reduction(
             _shift_mechanism(item, block.absolute_start_offset) for item in body
         )
 
-    detector_sets = [item.detectors for item in body]
-    if any(not detectors for detectors in detector_sets):
+    # The reduction below groups by the decoder-facing consumer signature, so
+    # the no-collision argument must be made in that same space. For decomposed
+    # bodies the raw XOR-folded detector sets can differ across iterations
+    # while the hint-union consumer signature sets collide; falling back on
+    # raw-set equality alone would let the multiplicity shortcut silently drop
+    # a cross-iteration conflict. Hint unions are supersets of raw folds, and
+    # span the raw span, so the delta bound is also computed here.
+    consumer_sets = [_consumer_signature(item)[0] for item in body]
+    if any(not consumer for consumer in consumer_sets):
         return None
-    min_detector = min(min(detectors) for detectors in detector_sets)
-    max_detector = max(max(detectors) for detectors in detector_sets)
+    min_detector = min(min(consumer) for consumer in consumer_sets)
+    max_detector = max(max(consumer) for consumer in consumer_sets)
     body_span = max_detector - min_detector
     stride = abs(block.detector_offset_per_iteration)
     max_delta = min(block.count - 1, body_span // stride)
@@ -225,9 +275,9 @@ def _symbolic_cross_scope_reduction(
     for delta in range(1, max_delta + 1):
         offset = delta * block.detector_offset_per_iteration
         shifted = [_shift_mechanism(item, offset) for item in body]
-        for left in body:
+        for left_union in consumer_sets:
             for right in shifted:
-                if left.detectors == right.detectors:
+                if left_union == _consumer_signature(right)[0]:
                     return None
 
     reduction = _reduce_cross_scope_mechanisms(
@@ -393,9 +443,9 @@ def _origin_mechanisms(
                             item.component_detector_target_counts
                         ),
                     )
-                absolute_signature = (witness.detectors, witness.observables)
-                if absolute_signature in signatures:
-                    result.setdefault(absolute_signature, []).append((witness, path))
+                consumer_signature = _consumer_signature(witness)
+                if consumer_signature in signatures:
+                    result.setdefault(consumer_signature, []).append((witness, path))
             elif isinstance(item, RepeatBlock):
                 for k in range(item.count):
                     walk(
@@ -502,7 +552,7 @@ def _iter_declared_mechanisms(items):
 
 
 def _repeated_target_failure(
-    repeated: list[ErrorMechanism], max_shown: int
+    repeated: list[ErrorMechanism], max_shown: int, skipped_all_decomposed: int = 0
 ) -> PropertyResult:
     """Build the ``duplicates`` failure for instructions that repeat a target."""
     lines = [
@@ -511,6 +561,13 @@ def _repeated_target_failure(
     ]
     if len(repeated) > max_shown:
         lines.append(f"(and {len(repeated) - max_shown} more)")
+    skipped_clause = ""
+    if skipped_all_decomposed:
+        skipped_clause = (
+            f" {skipped_all_decomposed} all-decomposed group(s) were treated as "
+            f"intentional multi-decomposition and do not fail by default; pass "
+            f"flag_mixed_decompositions=True to audit them."
+        )
     return PropertyResult(
         name="duplicates",
         passed=False,
@@ -521,7 +578,7 @@ def _repeated_target_failure(
             f"target cancels), but DEM readers disagree: some cancel, some "
             f"keep a self-loop, and at least one mainstream decoder rejects "
             f"the model. Stim itself folds duplicates before export, so this "
-            f"shape comes from another producer or a hand edit."
+            f"shape comes from another producer or a hand edit." + skipped_clause
         ),
         counter_example="\n".join(lines),
         counter_example_data={
@@ -531,6 +588,7 @@ def _repeated_target_failure(
                 f"{' '.join(mech.repeated_targets)}"
                 for mech in repeated
             ],
+            "skipped_all_decomposed_count": skipped_all_decomposed,
         },
         hint=(
             "Re-export the DEM from a producer that XOR-folds repeated "
@@ -630,6 +688,13 @@ def check_sensitivity(model: ErrorModel, max_shown: int = _MAX_SHOWN) -> Propert
     discloses such a model as vacuous; failing each declared detector here
     would turn a legitimate noiseless artifact (for example an ideal reference
     DEM compiled by clifft or LightStim) into an ``error``-grade report.
+
+    If ``model.expected_detector_ids`` is supplied it is the authoritative
+    detector set (plus any detector with coordinates). Stim's inferred range is
+    then not used, so gap IDs between sparse labels are not obligations. The
+    supplied set must be the complete declared detector set: an incomplete
+    set can mask a genuinely dead detector. Without it, Stim's inferred range
+    ``0..num_detectors-1`` is checked.
     """
     if not _has_error_mechanisms(model):
         return PropertyResult(
@@ -642,6 +707,8 @@ def check_sensitivity(model: ErrorModel, max_shown: int = _MAX_SHOWN) -> Propert
                 "can be shown to be dead; the report discloses the model as "
                 "vacuous."
             ),
+            counter_example="skipped: no error mechanisms declared; detector liveness cannot be evaluated",
+            counter_example_data={"reason": "no_error_mechanisms"},
         )
 
     intervals: dict[tuple[int, int], list[tuple[int, int]]] = {}
@@ -713,7 +780,13 @@ def check_sensitivity(model: ErrorModel, max_shown: int = _MAX_SHOWN) -> Propert
                 return True
         return False
 
-    dead = sorted(d for d in model.detectors if not is_participating(d))
+    expected_ids = getattr(model, "expected_detector_ids", None)
+    if expected_ids is not None:
+        declared_detectors = set(expected_ids) | set(model.detector_coords)
+    else:
+        declared_detectors = set(model.detectors)
+
+    dead = sorted(d for d in declared_detectors if not is_participating(d))
 
     if dead:
         counter = "Detector(s) not triggered by any error mechanism: " + ", ".join(
@@ -767,18 +840,26 @@ def check_observable_coverage(
     observables declared (clifft's ideal reference, LightStim's sequential
     compile), and the report layer already discloses the model as vacuous;
     failing every observable would make a correct control artifact exit 1.
+
+    When ``model.expected_observables`` is declared (e.g. via
+    ``--context expected_observables=N``), the declared set is the union of the
+    DEM's own observables and ``range(N)``: a dropped last-referencer that made
+    ``stim`` report zero observables is still caught. An undeclared count leaves
+    behavior unchanged.
     """
     if not _has_error_mechanisms(model):
         return PropertyResult(
             name="observable_coverage",
             passed=False,
-            severity="error",
+            severity="warning",
             status="skipped",
             message=(
                 "skipped: the DEM declares no error mechanisms, so no observable "
                 "can be shown to be uncovered; the report discloses the model as "
                 "vacuous."
             ),
+            counter_example="skipped: no error mechanisms declared; observable coverage cannot be evaluated",
+            counter_example_data={"reason": "no_error_mechanisms"},
         )
 
     covered = {
@@ -787,7 +868,36 @@ def check_observable_coverage(
         for observable in template.mechanism.observables
     }
 
-    uncovered = sorted(model.observables - covered)
+    expected = getattr(model, "expected_observables", None)
+    if expected is None:
+        declared = set(model.observables)
+    elif expected > _MAX_EXPECTED_OBSERVABLES:
+        return PropertyResult(
+            name="observable_coverage",
+            passed=False,
+            severity="warning",
+            status="inconclusive",
+            message=(
+                f"inconclusive: declared expected_observables={expected} exceeds "
+                f"the budget of {_MAX_EXPECTED_OBSERVABLES}; materialising the "
+                f"full declared set would be a hang risk."
+            ),
+            counter_example=(
+                f"expected_observables={expected} exceeds budget "
+                f"{_MAX_EXPECTED_OBSERVABLES}."
+            ),
+            counter_example_data={
+                "expected_observables": expected,
+                "budget": _MAX_EXPECTED_OBSERVABLES,
+            },
+        )
+    else:
+        # Union with the observables already declared in the DEM text so that a
+        # declared count can only add obligations, never hide an observable that
+        # the DEM itself references (soundness: no false pass from a low count).
+        declared = set(model.observables) | set(range(expected))
+
+    uncovered = sorted(declared - covered)
 
     if uncovered:
         counter = "Observable(s) not flipped by any error mechanism: " + ", ".join(
@@ -916,7 +1026,11 @@ def check_probability_bounds(
     )
 
 
-def check_duplicates(model: ErrorModel, max_shown: int = _MAX_SHOWN) -> PropertyResult:
+def check_duplicates(
+    model: ErrorModel,
+    max_shown: int = _MAX_SHOWN,
+    flag_mixed_decompositions: bool = False,
+) -> PropertyResult:
     """Flag error mechanisms that share the same (detectors, observables) signature.
 
     The property checked is signature injectivity. On multi-round circuit-level
@@ -948,6 +1062,13 @@ def check_duplicates(model: ErrorModel, max_shown: int = _MAX_SHOWN) -> Property
     decoder-facing view), not the raw XOR-folded target list, so that distinct
     decompositions do not collide with unrelated mechanisms.
 
+    Augmentation-produced DEMs (arXiv:2611.06605) legitimately emit one
+    instruction per decomposition of the same hyperedge: same merged signature,
+    different component splits. Such all-decomposed mixed groups are treated as
+    intentional multi-decomposition and do not fail this check; mixed groups
+    involving an undecomposed mechanism keep the legacy "distinct fault paths"
+    finding. Pass ``flag_mixed_decompositions=True`` to also fail groups whose
+    members are all decomposed (useful for auditing augmentation output).
     Property: ∀m, m' ∈ mechanisms, m ≠ m' → (det(m), obs(m)) ≠ (det(m'), obs(m'))
               i.e., the signature map m ↦ (det(m), obs(m)) is injective.
     """
@@ -977,6 +1098,8 @@ def check_duplicates(model: ErrorModel, max_shown: int = _MAX_SHOWN) -> Property
     lines = []
     groups: list[dict[str, Any]] = []
     mixed_groups = 0
+    skipped_all_decomposed = 0
+    failing_duplicates: dict[tuple, list[float]] = {}
     for (dets, obs), probs in duplicates.items():
         full_targets = [f"D{d}" for d in sorted(dets)] + [f"L{o}" for o in sorted(obs)]
         coords = {
@@ -987,8 +1110,27 @@ def check_duplicates(model: ErrorModel, max_shown: int = _MAX_SHOWN) -> Property
         p_fused = _xor_fold(probs)
         structures = sorted(decomps.get((dets, obs), {("plain",)}))
         is_mixed = len(structures) > 1
-        if is_mixed:
+        # Intentional multi-decomposition (arXiv:2611.06605): when *all*
+        # contributing mechanisms are themselves decomposed and differ only in
+        # their component split, the group is multiple decompositions of one
+        # hyperedge, not a signature collision. Such groups are informational
+        # only and do not fail the check. A mixed group that involves a plain
+        # (undecomposed) mechanism keeps the legacy "distinct fault paths"
+        # finding.
+        all_decomposed = (
+            is_mixed
+            and all(
+                (isinstance(s, tuple) and len(s) > 0 and s[0] == "decomposed")
+                for s in structures
+            )
+            and len(structures) == len(probs)
+        )
+        if is_mixed and not all_decomposed:
             mixed_groups += 1
+        if all_decomposed and not flag_mixed_decompositions:
+            skipped_all_decomposed += 1
+            continue
+        failing_duplicates[(dets, obs)] = probs
         groups.append(
             {
                 "signature": full_targets or ["(no detectors)"],
@@ -1010,9 +1152,26 @@ def check_duplicates(model: ErrorModel, max_shown: int = _MAX_SHOWN) -> Property
         lines.append(
             f"signature {sig}{mixed_tag}: p = {{{prob_list}}} -> p_eff = {p_fused:.6g}"
         )
+    if not groups:
+        if repeated:
+            return _repeated_target_failure(repeated, max_shown, skipped_all_decomposed)
+        message = "No duplicate mechanism signatures found."
+        if skipped_all_decomposed:
+            message += (
+                f" ({skipped_all_decomposed * reduction.multiplicity} "
+                f"all-decomposed group(s) treated as "
+                f"intentional multi-decomposition; pass "
+                f"flag_mixed_decompositions=True to fail them.)"
+            )
+        return PropertyResult(
+            name="duplicates",
+            passed=True,
+            severity="warning",
+            message=message,
+        )
     counter = "\n".join(lines[:max_shown])
-    if len(duplicates) > max_shown:
-        counter += f"\n(and {len(duplicates) - max_shown} more)"
+    if len(failing_duplicates) > max_shown:
+        counter += f"\n(and {len(failing_duplicates) - max_shown} more)"
     if repeated:
         repeated_lines = [
             f"error({mech.probability}) repeats {' '.join(mech.repeated_targets)}"
@@ -1022,18 +1181,25 @@ def check_duplicates(model: ErrorModel, max_shown: int = _MAX_SHOWN) -> Property
             repeated_lines.append(f"(and {len(repeated) - max_shown} more)")
         counter += "\n" + "\n".join(repeated_lines)
     all_dup_mechs: list[str] = []
-    for (dets, obs), probs in duplicates.items():
+    for (dets, obs), probs in failing_duplicates.items():
         tgt = " ".join([f"D{d}" for d in sorted(dets)] + [f"L{o}" for o in sorted(obs)])
         tgt_str = f" {tgt}" if tgt else ""
         for p in probs:
             all_dup_mechs.append(f"error({p}){tgt_str}")
-    total_duplicate_signatures = len(duplicates) * reduction.multiplicity
+    total_duplicate_signatures = len(failing_duplicates) * reduction.multiplicity
     mixed_clause = ""
     if mixed_groups:
         mixed_clause = (
-            f" {mixed_groups} of {len(duplicates)} group(s) are mixed "
+            f" {mixed_groups} of {len(failing_duplicates)} group(s) are mixed "
             f"(mechanisms with different decomposition structures share only "
             f"the merged signature — distinct fault paths, not true duplicates)."
+        )
+    skipped_clause = ""
+    if skipped_all_decomposed:
+        skipped_clause = (
+            f" {skipped_all_decomposed} all-decomposed group(s) were treated as "
+            f"intentional multi-decomposition and do not fail by default; pass "
+            f"flag_mixed_decompositions=True to audit them."
         )
     repeat_clause = ""
     if repeated:
@@ -1048,21 +1214,32 @@ def check_duplicates(model: ErrorModel, max_shown: int = _MAX_SHOWN) -> Property
         severity="warning",
         message=(
             f"Found {total_duplicate_signatures} duplicate mechanism signature(s) "
-            f"across {len(duplicates)} distinct location(s). Distinct fault "
+            f"across {len(failing_duplicates) * reduction.multiplicity} distinct location(s). Distinct fault "
             f"paths can legitimately share a (detector, observable) signature "
             f"on multi-round circuit-level DEMs (signature collision); if this "
             f"DEM was assembled by concatenating sub-circuit DEMs, the same "
             f"fault path may instead be double-counted. The decoder-facing "
             f"probability for a shared signature is the XOR-folded value "
             f"p_eff = p1*(1-p2) + p2*(1-p1) (iterated for 3+), shown per "
-            f"group in the counter-example." + mixed_clause + repeat_clause
+            f"group in the counter-example."
+            + mixed_clause
+            + skipped_clause
+            + repeat_clause
         ),
         counter_example=counter,
         counter_example_data={
             "mechanisms": all_dup_mechs,
             "signature_count": total_duplicate_signatures,
-            "location_count": len(duplicates),
+            "location_count": len(failing_duplicates) * reduction.multiplicity,
             "mixed_group_count": mixed_groups,
+            "skipped_all_decomposed_count": skipped_all_decomposed
+            * reduction.multiplicity,
+            "scope_note": (
+                "All-decomposed groups (augmentation pattern) are treated as "
+                "intentional multi-decomposition and do not fail unless "
+                "flag_mixed_decompositions=True; such groups may launder a "
+                "genuine cross-instance duplicate."
+            ),
             "repeated_target_mechanisms": [
                 f"error({mech.probability}) repeats "
                 f"{' '.join(mech.repeated_targets)}"
@@ -1176,6 +1353,18 @@ def check_correctability(
     ``^``-decomposition components (the decoder-facing view), not the raw
     XOR-folded target list, matching how sinter/pymatching consume components.
     """
+
+    def _format_witness_mechanism(mech):
+        if mech.decomposition_hints:
+            components = " ^ ".join(
+                " ".join(
+                    [f"D{d}" for d in sorted(cdets)] + [f"L{o}" for o in sorted(cobs)]
+                )
+                for cdets, cobs in mech.decomposition_hints
+            )
+            return f"error({mech.probability}) {components}"
+        return _format_mech(mech)
+
     reduction = _cross_scope_reduction(model)
     conflicts = reduction.conflicts
     # A conflict occurs when a syndrome (detector set) maps to more than one distinct observable set,
@@ -1199,7 +1388,7 @@ def check_correctability(
                 for obs in sorted(obs_set, key=lambda s: sorted(s))
             )
             witness_text = ", ".join(
-                f"{_format_mech(mech)} (iteration {path or (0,)})"
+                f"{_format_witness_mechanism(mech)} (iteration {path or (0,)})"
                 for obs in sorted(obs_set, key=lambda s: sorted(s))
                 for mech, path in origins.get((dets, obs), [])
             )
@@ -1210,16 +1399,28 @@ def check_correctability(
         counter = "; ".join(lines)
         if len(conflicts) > max_shown:
             counter += f" (and {len(conflicts) - max_shown} more)"
+        decomps = _decompositions_per_signature(model)
+        mixed_conflicts = 0
+        for dets, obs_set in conflicts.items():
+            structures: set[tuple] = set()
+            for obs in obs_set:
+                structures.update(decomps.get((dets, obs), {("plain",)}))
+            if len(structures) > 1:
+                mixed_conflicts += 1
         conflicts_list = []
         for dets, obs_set in shown_conflicts:
             witnesses = [
                 {
-                    "mechanism": _format_mech(mech),
+                    "mechanism": _format_witness_mechanism(mech),
                     "iteration": list(path),
                 }
                 for obs in sorted(obs_set, key=lambda s: sorted(s))
                 for mech, path in origins.get((dets, obs), [])
             ]
+            structures = set()
+            for obs in obs_set:
+                structures.update(decomps.get((dets, obs), {("plain",)}))
+            is_mixed = len(structures) > 1
             conflicts_list.append(
                 {
                     "syndrome": sorted(dets),
@@ -1227,6 +1428,7 @@ def check_correctability(
                         sorted(obs) for obs in sorted(obs_set, key=lambda s: sorted(s))
                     ],
                     "witnesses": witnesses,
+                    "mixed_decomposition": is_mixed,
                 }
             )
         total_conflicts = len(conflicts) * reduction.multiplicity
@@ -1244,6 +1446,7 @@ def check_correctability(
             counter_example_data={
                 "conflicts": conflicts_list,
                 "total_conflicts": total_conflicts,
+                "mixed_conflict_count": mixed_conflicts * reduction.multiplicity,
                 "witnesses_truncated": len(conflicts) > max_shown,
             },
             hint=(
@@ -1309,7 +1512,14 @@ def check_null_mechanism(
         total_instances = sum(
             _template_multiplicity(template) for template in violating_templates
         )
-        lines = [_format_mech(mech) for mech in violations[:max_shown]]
+        lines = []
+        for mech in violations[:max_shown]:
+            line = _format_mech(mech)
+            if mech.repeated_targets:
+                line += " — folded from repeated targets: " + " ".join(
+                    mech.repeated_targets
+                )
+            lines.append(line)
         counter = "; ".join(lines)
         if len(violations) > max_shown:
             counter += f" (and {len(violations) - max_shown} more)"
@@ -1327,6 +1537,9 @@ def check_null_mechanism(
             counter_example=counter,
             counter_example_data={
                 "mechanisms": [_format_mech(mech) for mech in violations],
+                "repeated_targets": [
+                    list(mech.repeated_targets) for mech in violations
+                ],
                 "instance_count": total_instances,
             },
         )
@@ -1528,13 +1741,37 @@ def check_boundary_symmetry(
 
     obs_dists = _observable_distances(model)
     reachable = {obs: d for obs, d in obs_dists.items() if d is not None}
+    unknown = sorted(obs for obs, d in obs_dists.items() if d is None)
+
+    if unknown:
+        shown = ", ".join(f"L{obs}" for obs in unknown)
+        return PropertyResult(
+            name="boundary_symmetry",
+            passed=False,
+            severity="warning",
+            status="inconclusive",
+            message=(
+                f"inconclusive: per-observable distance could not be determined "
+                f"for {shown}; boundary symmetry cannot be certified."
+            ),
+            counter_example=(f"Unknown per-observable distance for {shown}."),
+            counter_example_data={
+                "distances": {obs: d for obs, d in sorted(obs_dists.items())},
+                "unknown": unknown,
+            },
+        )
 
     if not reachable:
         return PropertyResult(
             name="boundary_symmetry",
-            passed=True,
+            passed=False,
             severity="warning",
-            message="Could not determine per-observable distances.",
+            status="inconclusive",
+            message="inconclusive: could not determine per-observable distances.",
+            counter_example="No per-observable distance could be determined.",
+            counter_example_data={
+                "distances": {obs: d for obs, d in sorted(obs_dists.items())}
+            },
         )
 
     max_d = max(reachable.values())
@@ -1601,8 +1838,10 @@ def check_connectivity(
 
     Property: the detector-mechanism Tanner graph has exactly one connected component.
     """
+    flat = model.flattened()
+    declared_detectors = _declared_detector_ids(model, flat)
     g: dict[object, set] = {}
-    for d in model.detectors:
+    for d in declared_detectors:
         g.setdefault(d, set())
 
     # One boundary node per declared observable; fall back to a single node when
@@ -1617,7 +1856,7 @@ def check_connectivity(
     else:
         boundary_nodes = {}
 
-    for mech in model.flattened():
+    for mech in flat:
         dets = sorted(mech.detectors)
         if len(dets) == 0:
             pass  # handled by completeness
@@ -1662,6 +1901,8 @@ def check_connectivity(
                     "skipped: the DEM is explicitly decomposed/multi-component, "
                     "so single-graph connectivity is not a meaningful invariant."
                 ),
+                counter_example="skipped: explicitly decomposed/multi-component DEM; single-graph connectivity not meaningful",
+                counter_example_data={"reason": "decomposed_model"},
             )
         severity = "error" if single_decoding_graph else "warning"
         return PropertyResult(
@@ -1683,7 +1924,9 @@ def check_connectivity(
 
 # Check Registry
 def check_high_probability_mechanisms(
-    model: ErrorModel, threshold: float = 0.3
+    model: ErrorModel,
+    threshold: float = 0.3,
+    allow_erasure: bool = False,
 ) -> PropertyResult:
     """Verify no error mechanism has probability above the configured threshold.
 
@@ -1703,20 +1946,42 @@ def check_high_probability_mechanisms(
 
     Adjust threshold upward (e.g. 0.4) for intentionally high-noise test DEMs.
 
+    ``allow_erasure=True`` raises the effective threshold to 1.0 so that
+    heralded erasure channels (p in (0, 1]) do not trip this check.
+
+    Note: the model carries no channel-type marker, so this exempts *every*
+    mechanism while the flag is set, including a genuine high-probability
+    Pauli mechanism. Set it only on models that are dominated by heralded
+    erasure.
+
     Property: ∀m ∈ mechanisms, p(m) ≤ threshold
     (threshold defaults to 0.3; mechanisms at or below the threshold pass)
     """
+    if not isinstance(allow_erasure, bool):
+        return PropertyResult(
+            name="high_probability_mechanisms",
+            passed=False,
+            severity="warning",
+            status="skipped",
+            message=(
+                "skipped: allow_erasure must be a boolean " f"(got {allow_erasure!r})."
+            ),
+            counter_example=f"invalid allow_erasure: {allow_erasure!r}",
+            counter_example_data={"allow_erasure": allow_erasure},
+        )
+
+    effective_threshold = 1.0 if allow_erasure else threshold
     violating_templates = [
         template
         for template in _iter_repeat_templates(model)
-        if template.mechanism.probability > threshold
+        if template.mechanism.probability > effective_threshold
     ]
 
-    if violating_templates:
-        violations = [
-            _shift_mechanism(template.mechanism, template.absolute_start)
-            for template in violating_templates
-        ]
+    violations = [
+        _shift_mechanism(template.mechanism, template.absolute_start)
+        for template in violating_templates
+    ]
+    if violations:
         offenders_sorted = sorted(violations, key=lambda m: m.probability, reverse=True)
         worst = offenders_sorted[0]
         targets = " ".join(f"D{d}" for d in sorted(worst.detectors))
@@ -1727,7 +1992,7 @@ def check_high_probability_mechanisms(
         )
         counter = (
             f"error({worst.probability}) {targets}{obs_str} "
-            f"— highest probability mechanism (threshold: {threshold})"
+            f"— highest probability mechanism (threshold: {effective_threshold})"
         )
         total_instances = sum(_template_multiplicity(t) for t in violating_templates)
         return PropertyResult(
@@ -1736,7 +2001,8 @@ def check_high_probability_mechanisms(
             severity="warning",
             message=(
                 f"Found {total_instances} mechanism instance(s) across "
-                f"{len(violations)} distinct location(s) with probability > {threshold}. "
+                f"{len(violations)} distinct location(s) with probability > "
+                f"{effective_threshold}. "
                 f"On a low-noise device this is unexpected and may indicate that "
                 f"probabilities were summed (p1 + p2) instead of correctly combined "
                 f"(p1 + p2 - 2*p1*p2) when merging sub-circuit DEMs. Consider "
@@ -1747,6 +2013,9 @@ def check_high_probability_mechanisms(
             counter_example_data={
                 "mechanisms": [_format_mech(m) for m in violations],
                 "instance_count": total_instances,
+                "threshold": threshold,
+                "effective_threshold": effective_threshold,
+                "allow_erasure": allow_erasure,
             },
         )
 
@@ -1754,7 +2023,1172 @@ def check_high_probability_mechanisms(
         name="high_probability_mechanisms",
         passed=True,
         severity="warning",
-        message=f"All mechanism probabilities are ≤ {threshold}.",
+        message=f"All mechanism probabilities are ≤ {effective_threshold}.",
+    )
+
+
+def _detector_components(mech: ErrorMechanism) -> tuple[frozenset[int], ...]:
+    """Return XOR-folded detector sets for a mechanism's ``^`` components.
+
+    Stim's reference ``is_graphlike`` predicate
+    (``src/stim/simulators/error_analyzer.test.cc``, ``is_graph_like``) applies the
+    two-detector limit *per separator-delimited component*: ``error(0.0625) D0 D3
+    ^ D1 D2 ^ D4`` is graphlike even though its XOR fold flips five detectors.
+    The frontend preserves those components in
+    ``ErrorMechanism.decomposition_hints``. An undecomposed instruction has no
+    components, and its folded detector set is then the whole effect of the
+    mechanism, so it is returned as the single component.
+    """
+    if mech.decomposition_hints:
+        return tuple(dets for dets, _ in mech.decomposition_hints)
+    return (mech.detectors,)
+
+
+def _format_mech_components(mech: ErrorMechanism) -> str:
+    """Format a mechanism as ``error(p) D0 D3 ^ D1 D2`` when it is decomposed."""
+    if not mech.decomposition_hints:
+        return _format_mech(mech)
+    parts = []
+    for dets, obs in mech.decomposition_hints:
+        targets = [f"D{d}" for d in sorted(dets)] + [f"L{o}" for o in sorted(obs)]
+        parts.append(" ".join(targets) if targets else "(empty)")
+    return f"error({mech.probability}) " + " ^ ".join(parts)
+
+
+def _component_arity(mech: ErrorMechanism) -> int:
+    """Return the raw detector-target count of the widest ``^`` component."""
+    return max(_component_detector_target_counts(mech), default=0)
+
+
+def _component_detector_target_counts(mech: ErrorMechanism) -> tuple[int, ...]:
+    """Return raw detector-target counts, falling back for hand-built models."""
+    if mech.component_detector_target_counts:
+        return mech.component_detector_target_counts
+    return tuple(len(component) for component in _detector_components(mech))
+
+
+def check_mechanism_arity(
+    model: ErrorModel,
+    max_check_weight: int = 2,
+    max_shown: int = _MAX_SHOWN,
+) -> PropertyResult:
+    """Decoder-compatibility check (component arity).
+
+    **Arity (primary).** Reports mechanisms whose widest ``^`` component
+    exceeds ``max_check_weight`` raw detector targets (default 2). Arity is
+    measured before parity-folding within each separator-delimited component,
+    consistent with Stim's ``is_graphlike`` reference predicate on the tested
+    instances (no formal proof of equivalence is provided):
+    ``error(0.0625) D0 D3 ^ D1 D2 ^ D4`` is graphlike (components of
+    at most two raw detector targets each) even though its XOR fold flips five
+    detectors,
+    while an undecomposed ``error(0.1) D0 D1 D2`` is not. Arity > 2 breaks the
+    graphlike assumption
+    and is MWPM-incompatible; it is *not* incorrect (colour codes legitimately
+    have arity-3 errors — Webster & Higgott arXiv:2603.22532 §4.3.3, Table 13;
+    coherent gate noise produces three- and four-detector mechanisms absent
+    from the Pauli-twirled model entirely — Takou & Brown arXiv:2510.23797
+    §III.3), so the finding is a ``warning``, never an ``error``. Remediation
+    is provenance-dependent: decompose (stochastic origin) or switch to a
+    hyperedge-native decoder (coherent/learned origin); "undecomposed" is not
+    the default reading. ``max_check_weight`` is parameterisable (> 2 for
+    hyperedge-native qLDPC decoders).
+
+    Detector degree (how many mechanisms touch a single detector) is a
+    separate concern and is not measured here; this check focuses on
+    component arity only.
+    **Severity.** Always ``warning``: arity > ``max_check_weight`` is a
+    decoder-compatibility fact, not a universal correctness defect. Enable this
+    check via the ``graphlike`` profile (or set ``max_check_weight`` to a
+    hyperedge-native decoder's limit) to avoid false positives on codes that
+    legitimately use hyperedges.
+
+    Output contract: maximum observed raw component arity, maximum XOR-fold
+    arity, offending detector sets and target counts, affected observables,
+    hyperedge count, the component-arity histogram, and the decomposed form of
+    each offending mechanism.
+    **Shift-invariance.** Component arity depends only on the cardinality of
+    each ``^``-component's detector set and on observable membership; neither
+    changes under the detector-ID shift a repeat applies (cardinalities are
+    preserved and observable IDs are never shifted). The check therefore
+    evaluates the flattened model, which expands repeats, and needs no
+    template-local fast path.
+
+    Property: every `^` component has at most `max_check_weight` raw detector targets.
+    """
+    # No applicability gate: when this function runs it always emits a
+    # verdict; selection is the caller's job. Registered in LOCAL_CHECKS and
+    # enabled for the `graphlike` profile, so `--profile graphlike` and
+    # `emlint.check(profile="graphlike")` run it as part of the production
+    # battery.
+    if isinstance(max_shown, bool) or not isinstance(max_shown, int) or max_shown < 1:
+        return _invalid_max_shown_result("mechanism_arity", max_shown)
+
+    if (
+        isinstance(max_check_weight, bool)
+        or not isinstance(max_check_weight, int)
+        or max_check_weight < 1
+    ):
+        return PropertyResult(
+            name="mechanism_arity",
+            passed=False,
+            severity="warning",
+            status="skipped",
+            message=(
+                "skipped: max_check_weight must be an integer >= 1 "
+                f"(got {max_check_weight!r})."
+            ),
+            counter_example=f"invalid max_check_weight: {max_check_weight!r}",
+            counter_example_data={"max_check_weight": max_check_weight},
+        )
+    flat = model.flattened()
+    arities = [_component_arity(mech) for mech in flat]
+    max_arity = max(arities) if arities else 0
+    max_folded_arity = max((len(mech.detectors) for mech in flat), default=0)
+    hyperedges = [mech for mech in flat if _component_arity(mech) > max_check_weight]
+    histogram: dict[int, int] = {}
+    for arity in arities:
+        histogram[arity] = histogram.get(arity, 0) + 1
+
+    offending_detector_sets = [sorted(mech.detectors) for mech in hyperedges]
+    offending_components = [
+        [sorted(component) for component in _detector_components(mech)]
+        for mech in hyperedges
+    ]
+    affected_observables = sorted({o for mech in hyperedges for o in mech.observables})
+
+    if hyperedges:
+        lines = []
+        for mech in hyperedges[:max_shown]:
+            arity = _component_arity(mech)
+            repeated_note = (
+                f"; repeated target labels: {' '.join(mech.repeated_targets)}"
+                if mech.repeated_targets
+                else ""
+            )
+            if mech.decomposition_hints:
+                detail = f"has an arity-{arity} component{repeated_note}"
+            else:
+                detail = f"has arity {arity}{repeated_note}"
+            lines.append(
+                f"{_format_mech_components(mech)} {detail} "
+                f"(max allowed: {max_check_weight})"
+            )
+        if len(hyperedges) > max_shown:
+            lines.append(f"(and {len(hyperedges) - max_shown} more)")
+        counter = "; ".join(lines)
+        return PropertyResult(
+            name="mechanism_arity",
+            passed=False,
+            severity="warning",
+            message=(
+                f"Found {len(hyperedges)} mechanism(s) with component arity > "
+                f"{max_check_weight}. Max observed component "
+                f"arity: {max_arity} (max XOR-fold arity: {max_folded_arity})."
+            ),
+            counter_example=counter,
+            counter_example_data={
+                "max_arity": max_arity,
+                "max_folded_arity": max_folded_arity,
+                "hyperedge_count": len(hyperedges),
+                "offending_detector_sets": offending_detector_sets,
+                "offending_components": offending_components,
+                "offending_component_target_counts": [
+                    list(_component_detector_target_counts(mech)) for mech in hyperedges
+                ],
+                "affected_observables": affected_observables,
+                "arity_histogram": histogram,
+                "mechanisms": [_format_mech_components(m) for m in hyperedges],
+            },
+        )
+
+    return PropertyResult(
+        name="mechanism_arity",
+        passed=True,
+        severity="warning",
+        message=(
+            f"All mechanisms have component arity ≤ {max_check_weight}. "
+            f"Max observed component arity: {max_arity} "
+            f"(max XOR-fold arity: {max_folded_arity})."
+        ),
+    )
+
+
+def _gf2_rank_and_dependencies(
+    rows: list[int],
+) -> tuple[int, list[tuple[int, frozenset[int]]]]:
+    """Return (rank, dependent rows) of a GF(2) matrix given as row bitmasks.
+
+    Bit ``j`` of each row is column ``j``. During elimination each reduced row
+    carries a companion bitmask of the original rows composing it; a row that
+    reduces to zero therefore yields an explicit dependency witness (the XOR
+    of its companion rows is the zero vector). Stdlib-only: Python ints act
+    as bitvectors, so no ``numpy`` dependency is needed (the GOOD_FIRST_ISSUE
+    spec suggested ``numpy``; the bitmask form removes the dependency while
+    keeping the elimination exact).
+    """
+    pivots: dict[int, tuple[int, int]] = {}
+    dependent: list[tuple[int, frozenset[int]]] = []
+    for i, row in enumerate(rows):
+        value, companion = row, 1 << i
+        while value:
+            high = value.bit_length() - 1
+            if high in pivots:
+                pivot_value, pivot_companion = pivots[high]
+                value ^= pivot_value
+                companion ^= pivot_companion
+            else:
+                pivots[high] = (value, companion)
+                break
+        if value == 0:
+            combo = frozenset(j for j in range(len(rows)) if (companion >> j) & 1)
+            dependent.append((i, combo - {i}))
+    return len(pivots), dependent
+
+
+def check_linear_independence(
+    model: ErrorModel,
+    expected_redundancy: int | None = None,
+    declared_profile: bool = False,
+    allow_dependent_observables: bool = False,
+    max_shown: int = _MAX_SHOWN,
+) -> PropertyResult:
+    """Verify observable independence and family-expected detector redundancy.
+
+     Two sub-checks sharing one GF(2) elimination over mechanism-incidence
+     rows (GOOD_FIRST_ISSUE.md #7, as corrected by DEFERRED_CHECKS.md §
+     ``linear_independence``):
+
+     1. **Observable rows linearly independent** (``error`` when
+    ``declared_profile=True``, else ``warning``). The
+        observable-incidence rows over GF(2) must be independent: dependent
+        observables mean the declared logical qubits do not actually exist
+        (one is a product of the others) — a correctness bug. Unaffected by
+        the severity correction. Sources: Derks et al. arXiv:2407.13826v3
+        §2.2; Holmes et al. arXiv:2606.13521v1.
+
+     2. **Detector redundancy matches the family expectation** (corrected
+        predicate). The original spec flagged *any* dependent detector rows
+        at ``error`` severity; that false-fails whole code families for which
+        redundant syndrome bits are structural — for encoded bivariate
+        bicycle codes their number is identically k/2 (Rowshan
+        arXiv:2609.39121v2, Eq. 11). The corrected predicate compares the
+        measured redundancy |D| − rank against a declared family expectation
+        (``expected_redundancy``, e.g. k/2 with independently trustworthy k);
+        a surplus or deficit of redundant bits is itself a finding. Without a
+        declared expectation the sub-check reports ``skipped``, never a clean
+        pass — a bare intolerance of dependence is a family assumption stated
+        as an invariant, not a check. The check is ``warning`` severity: both
+        sub-checks are family-dependent heuristics (dependent observables are
+        legitimate in degenerate codes), so neither a dependent-observable
+        finding nor a redundancy mismatch is reported as a deterministic
+        ``error``.
+
+     Dependency note: when sub-check 1 of the *observables* fails, k is
+     over-claimed and therefore not trustworthy, so the detector sub-check is
+     not evaluated.
+
+     Deactivation (``allow_dependent_observables=True``): waives sub-check 1
+     for code families whose dependent logical observables are structural
+     (GHZ-like preparations, parity-tree observables). When the flag is set and
+     the rows really are dependent, the check reports ``skipped`` rather than a
+     verdict, and the detector sub-check is still not evaluated — with
+     dependence permitted the declared observable set no longer pins down k, so
+     no family expectation is trustworthy. The flag is a library-API argument
+     only: no profile and no ``--context`` field supplies it.
+
+     Boundary (binding): the k/2 identity holds for bivariate bicycle codes
+     under the group-ring conventions of arXiv:2609.39121, not for arbitrary
+     DEMs; the expectation must come from the declared code family and is
+     never inferred from the DEM itself. Declared-but-unreferenced detectors
+     enter |D| and surface here as surplus redundancy.
+
+     Property: (1) the observable-incidence rows are linearly independent over
+     GF(2), unless ``allow_dependent_observables`` declares that dependence to
+     be structural for this code family (reported as ``skipped``); (2) the
+     detector redundancy |D| − rank equals the declared family expectation.
+    """
+    name = "linear_independence"
+    if isinstance(max_shown, bool) or not isinstance(max_shown, int) or max_shown < 1:
+        return _invalid_max_shown_result("linear_independence", max_shown)
+
+    if expected_redundancy is not None and (
+        isinstance(expected_redundancy, bool)
+        or not isinstance(expected_redundancy, int)
+        or expected_redundancy < 0
+    ):
+        return PropertyResult(
+            name=name,
+            passed=False,
+            severity="warning",
+            status="skipped",
+            message=(
+                "skipped: expected_redundancy must be a non-negative integer or "
+                f"None (got {expected_redundancy!r})."
+            ),
+            counter_example=f"invalid expected_redundancy: {expected_redundancy!r}",
+            counter_example_data={"expected_redundancy": expected_redundancy},
+        )
+    mechs = model.flattened()
+    ordered_obs = sorted(model.observables)
+    if not mechs:
+        if len(ordered_obs) <= 1:
+            return PropertyResult(
+                name=name,
+                passed=False,
+                severity="warning",
+                status="skipped",
+                message="skipped: no error mechanisms; incidence rank is undefined.",
+                counter_example="skipped: no error mechanisms; incidence rank undefined",
+                counter_example_data={
+                    "reason": "no_mechanisms",
+                    "observable_count": len(ordered_obs),
+                },
+            )
+        if allow_dependent_observables:
+            return PropertyResult(
+                name=name,
+                passed=False,
+                severity="warning",
+                status="skipped",
+                message=(
+                    "skipped: observable-independence sub-check deactivated "
+                    "(allow_dependent_observables=True); dependent observables "
+                    "are structural for this code family. Detector-redundancy "
+                    "sub-check not evaluated: with dependence permitted the "
+                    "declared observable set does not pin down k, so no family "
+                    "expectation is trustworthy."
+                ),
+                counter_example="skipped: observable-independence deactivated (allow_dependent_observables=True); no family expectation trustworthy",
+                counter_example_data={
+                    "reason": "allow_dependent_observables",
+                    "observable_count": len(ordered_obs),
+                },
+            )
+        # With no mechanisms every observable row is zero, so two or more
+        # declared observables are trivially dependent (duplicate support).
+        lines = [
+            f"L{ordered_obs[i]} = L{ordered_obs[0]}" for i in range(1, len(ordered_obs))
+        ]
+        return PropertyResult(
+            name=name,
+            passed=False,
+            severity="error" if declared_profile else "warning",
+            message=(
+                f"Observable rows are linearly dependent over GF(2): rank "
+                f"0 < {len(ordered_obs)} declared observables. Dependent "
+                f"observables mean the DEM claims more independent logical "
+                f"qubits than exist."
+            ),
+            counter_example="; ".join(lines),
+            counter_example_data={
+                "observable_rank": 0,
+                "declared_observables": len(ordered_obs),
+                "dependent_observables": [
+                    {"observable": ordered_obs[i], "equals": [ordered_obs[0]]}
+                    for i in range(1, len(ordered_obs))
+                ],
+            },
+        )
+
+    # Sub-check 1: observable independence (error on deficiency).
+    obs_row_bits: dict[int, int] = {o: 0 for o in ordered_obs}
+    for j, mech in enumerate(mechs):
+        for o in mech.observables:
+            if o in obs_row_bits:
+                obs_row_bits[o] |= 1 << j
+    obs_rank, obs_dependent = _gf2_rank_and_dependencies(
+        [obs_row_bits[o] for o in ordered_obs]
+    )
+
+    if allow_dependent_observables and obs_dependent:
+        return PropertyResult(
+            name=name,
+            passed=False,
+            severity="warning",
+            status="skipped",
+            message=(
+                "skipped: observable-independence sub-check deactivated "
+                "(allow_dependent_observables=True); dependent observables "
+                "are structural for this code family. Detector-redundancy "
+                "sub-check not evaluated: with dependence permitted the "
+                "declared observable set does not pin down k, so no family "
+                "expectation is trustworthy."
+            ),
+            counter_example="skipped: observable-independence deactivated; dependent observables are structural",
+            counter_example_data={
+                "reason": "allow_dependent_observables",
+                "observable_rank": obs_rank,
+                "declared_observables": len(ordered_obs),
+            },
+        )
+
+    if obs_dependent:
+        lines = []
+        for i, combo in obs_dependent[:max_shown]:
+            label = f"L{ordered_obs[i]}"
+            if combo:
+                others = " ⊕ ".join(f"L{ordered_obs[j]}" for j in sorted(combo))
+                lines.append(f"{label} = {others}")
+            else:
+                lines.append(f"{label} has no mechanism support")
+        if len(obs_dependent) > max_shown:
+            lines.append(f"(and {len(obs_dependent) - max_shown} more)")
+        return PropertyResult(
+            name=name,
+            passed=False,
+            severity="error" if declared_profile else "warning",
+            message=(
+                f"Observable rows are linearly dependent over GF(2): rank "
+                f"{obs_rank} < {len(ordered_obs)} declared observables. "
+                f"Dependent observables mean the DEM claims more independent "
+                f"logical qubits than exist. The detector-redundancy sub-check "
+                f"is not evaluated: dependent observables over-claim k, so no "
+                f"family expectation is trustworthy."
+            ),
+            counter_example="; ".join(lines),
+            counter_example_data={
+                "observable_rank": obs_rank,
+                "declared_observables": len(ordered_obs),
+                "dependent_observables": [
+                    {
+                        "observable": ordered_obs[i],
+                        "equals": sorted(ordered_obs[j] for j in combo),
+                    }
+                    for i, combo in obs_dependent
+                ],
+            },
+        )
+
+    severity = "error" if declared_profile else "warning"
+    if expected_redundancy is None:
+        return PropertyResult(
+            name=name,
+            passed=False,
+            severity="warning",
+            status="skipped",
+            message=(
+                "skipped: the detector-redundancy sub-check needs a declared "
+                "family expectation (expected_redundancy, e.g. k/2 for "
+                "bivariate bicycle codes); a bare intolerance of detector "
+                "dependence is a family assumption, not a check. Observable "
+                f"independence verified: rank {obs_rank} of "
+                f"{len(ordered_obs)}."
+            ),
+            counter_example=f"skipped: no declared family expectation; observable rank {obs_rank} of {len(ordered_obs)}",
+            counter_example_data={
+                "reason": "no_expected_redundancy",
+                "observable_rank": obs_rank,
+                "declared_observables": len(ordered_obs),
+            },
+        )
+
+    declared_detectors = _declared_detector_ids(model, mechs)
+    det_row_bits: dict[int, int] = {d: 0 for d in declared_detectors}
+    for j, mech in enumerate(mechs):
+        for d in mech.detectors:
+            if d in det_row_bits:
+                det_row_bits[d] |= 1 << j
+    det_rows = [det_row_bits[d] for d in sorted(det_row_bits)]
+    det_rank, _ = _gf2_rank_and_dependencies(det_rows)
+    redundancy = len(det_rows) - det_rank
+
+    if redundancy != expected_redundancy:
+        delta = redundancy - expected_redundancy
+        direction = "surplus" if delta > 0 else "deficit"
+        return PropertyResult(
+            name=name,
+            passed=False,
+            severity=severity,
+            message=(
+                f"Detector redundancy {redundancy} (|D|={len(det_rows)}, "
+                f"rank={det_rank}) deviates from the declared family "
+                f"expectation {expected_redundancy} by {abs(delta)} "
+                f"({direction}). A surplus or deficit of redundant syndrome "
+                f"bits is itself a finding."
+            ),
+            counter_example=(
+                f"redundancy |D| - rank = {redundancy}, expected "
+                f"{expected_redundancy} ({direction} {abs(delta)})"
+            ),
+            counter_example_data={
+                "redundancy": redundancy,
+                "expected_redundancy": expected_redundancy,
+                "detector_rank": det_rank,
+                "declared_detectors": len(det_rows),
+                "direction": direction,
+                "delta": abs(delta),
+            },
+        )
+
+    return PropertyResult(
+        name=name,
+        passed=True,
+        severity=severity,
+        message=(
+            f"Observable rows are linearly independent (rank {obs_rank} of "
+            f"{len(ordered_obs)}); detector redundancy {redundancy} matches "
+            f"the declared family expectation."
+        ),
+    )
+
+
+_COVERAGE_INCONCLUSIVE_RATIO = 0.5
+
+
+def _shift_local_mechanism(mechanism, offset: int) -> ErrorMechanism:
+    """Shift one mechanism for the restricted zero-stride evaluator."""
+    if offset == 0:
+        return mechanism
+    return ErrorMechanism(
+        probability=mechanism.probability,
+        detectors=frozenset(d + offset for d in mechanism.detectors),
+        observables=mechanism.observables,
+        decomposition_hints=tuple(
+            (frozenset(d + offset for d in cdets), cobs)
+            for cdets, cobs in mechanism.decomposition_hints
+        ),
+        repeated_targets=tuple(
+            _shift_target_label(label, offset) for label in mechanism.repeated_targets
+        ),
+        component_detector_target_counts=(mechanism.component_detector_target_counts),
+    )
+
+
+def _repeat_local_mechanisms(model: ErrorModel) -> Iterator[ErrorMechanism]:
+    """Yield exact local-check witnesses, collapsing only zero-stride repeats.
+
+    A zero-stride repeat renders every iteration with the same absolute detector
+    IDs, so per-mechanism predicates have the same verdict and witness after one
+    body evaluation. Any nonzero stride can change detector coordinates or create
+    a new witness, so this helper deliberately falls back to the exact flattened
+    traversal. This is a restricted optimization, not a general repeat algebra.
+    """
+    model._validate_tree()
+
+    def has_nonzero_stride(items) -> bool:
+        return any(
+            isinstance(item, RepeatBlock)
+            and (
+                item.detector_offset_per_iteration != 0 or has_nonzero_stride(item.body)
+            )
+            for item in items
+        )
+
+    if has_nonzero_stride(model.error_mechanisms):
+        yield from model.flattened()
+        return
+
+    def walk(items, offset: int):
+        for item in items:
+            if isinstance(item, ErrorMechanism):
+                yield _shift_local_mechanism(item, offset)
+            elif item.count:
+                yield from walk(item.body, offset + item.absolute_start_offset)
+
+    yield from walk(model.error_mechanisms, 0)
+
+
+def _spatial_distance(
+    left: tuple[float, ...], right: tuple[float, ...]
+) -> float | None:
+    """Return Euclidean distance in the first two spatial coordinates.
+
+    ``left``/``right`` are the spatial components of two detector
+    coordinates (i.e. with the round axis already removed); at least two
+    spatial dimensions are required to establish locality.
+    """
+    if len(left) < 2 or len(right) < 2:
+        return None
+    return math.hypot(left[0] - right[0], left[1] - right[1])
+
+
+def _coverage_disclosure(examined: int, unexamined: int) -> tuple[str, bool]:
+    """Return (disclosure_suffix, is_inconclusive) for partial coordinate coverage."""
+    if unexamined <= 0:
+        return "", False
+    total = examined + unexamined
+    suffix = (
+        f" {unexamined} of {total} checkable mechanism(s) unexamined "
+        f"due to missing detector coordinates."
+    )
+    if unexamined / total > _COVERAGE_INCONCLUSIVE_RATIO:
+        return suffix, True
+    return suffix, False
+
+
+def _inconclusive_coverage_result(
+    name: str, examined: int, unexamined: int
+) -> PropertyResult:
+    """Build the shared inconclusive result for too-partial coordinate coverage."""
+    return PropertyResult(
+        name=name,
+        passed=False,
+        severity="error",
+        status="inconclusive",
+        message="inconclusive: coordinate coverage too partial to audit.",
+        counter_example=(
+            f"{unexamined} of {examined + unexamined} checkable mechanism(s) "
+            f"unexamined due to missing detector coordinates."
+        ),
+        counter_example_data={"examined": examined, "unexamined": unexamined},
+    )
+
+
+def check_hook_errors(
+    model: ErrorModel,
+    max_span: int = 1,
+    max_spatial_distance: float = 1.5,
+    max_weight: int = 2,
+    max_shown: int = _MAX_SHOWN,
+    round_axis: int = -1,
+) -> PropertyResult:
+    """Flag local mechanisms spanning too many measurement rounds.
+
+    Note: ``max_weight`` here is the mechanism detector-count cap (how many
+    detectors a single mechanism may touch); it is unrelated to the
+    ``max_weight`` bounded-search depth used by the distance/detectability
+    family.
+
+    This is a warning heuristic for wrong CNOT ordering: it considers
+    mechanisms touching between 2 and ``max_weight`` detectors (default 2, the
+    historical weight-two behaviour), with coordinates for every endpoint,
+    whose pairwise spatial separations are all at most ``max_spatial_distance``
+    and whose time span exceeds ``max_span``. Mechanisms lacking a coordinate
+    with two spatial dimensions and a time for some endpoint are skipped
+    because their locality cannot be established; a DEM that declares no
+    coordinates at all yields an explicit ``skipped`` result, never a pass.
+    ``max_weight`` may be raised (for example to 4) to cover the higher-weight
+    hook errors produced by weight-8 stabilizers (arXiv:2610.41413).
+
+    Property: every checked local mechanism with 2..``max_weight`` detectors
+    has temporal span <= ``max_span``. This is not a completeness claim for
+    arbitrary hook errors.
+    """
+    if isinstance(max_shown, bool) or not isinstance(max_shown, int) or max_shown < 1:
+        return _invalid_max_shown_result("hook_errors", max_shown)
+
+    if (
+        isinstance(max_weight, bool)
+        or not isinstance(max_weight, int)
+        or max_weight < 2
+    ):
+        return PropertyResult(
+            name="hook_errors",
+            passed=False,
+            severity="warning",
+            status="skipped",
+            message=(
+                "skipped: max_weight must be an integer >= 2 "
+                f"(got {max_weight!r}); weight-1 mechanisms have no spatial "
+                "separation to audit."
+            ),
+            counter_example=f"invalid max_weight: {max_weight!r}",
+            counter_example_data={"max_weight": max_weight},
+        )
+
+    if isinstance(max_span, bool) or not isinstance(max_span, int) or max_span < 0:
+        return PropertyResult(
+            name="hook_errors",
+            passed=False,
+            severity="warning",
+            status="skipped",
+            message=(
+                "skipped: max_span must be a non-negative integer "
+                f"(got {max_span!r})."
+            ),
+            counter_example=f"invalid max_span: {max_span!r}",
+            counter_example_data={"max_span": max_span},
+        )
+
+    if (
+        isinstance(max_spatial_distance, bool)
+        or not isinstance(max_spatial_distance, (int, float))
+        or not math.isfinite(max_spatial_distance)
+        or max_spatial_distance <= 0
+    ):
+        return PropertyResult(
+            name="hook_errors",
+            passed=False,
+            severity="warning",
+            status="skipped",
+            message=(
+                "skipped: max_spatial_distance must be a positive number "
+                f"(got {max_spatial_distance!r})."
+            ),
+            counter_example=f"invalid max_spatial_distance: {max_spatial_distance!r}",
+            counter_example_data={"max_spatial_distance": max_spatial_distance},
+        )
+
+    if isinstance(round_axis, bool) or not isinstance(round_axis, int):
+        return PropertyResult(
+            name="hook_errors",
+            passed=False,
+            severity="warning",
+            status="skipped",
+            message=(
+                "skipped: round_axis must be an integer " f"(got {round_axis!r})."
+            ),
+            counter_example=f"invalid round_axis: {round_axis!r}",
+            counter_example_data={"round_axis": round_axis},
+        )
+
+    if not model.detector_coords:
+        return PropertyResult(
+            name="hook_errors",
+            passed=False,
+            severity="warning",
+            status="skipped",
+            message=(
+                "skipped: no detector coordinates are declared; locality "
+                "cannot be established, so no temporal span was measured."
+            ),
+            counter_example="skipped: no detector coordinates declared; locality cannot be established",
+            counter_example_data={"reason": "no_detector_coords"},
+        )
+
+    coord_dims = {len(c) for c in model.detector_coords.values() if c}
+    if len(coord_dims) > 1:
+        return PropertyResult(
+            name="hook_errors",
+            passed=False,
+            severity="warning",
+            status="inconclusive",
+            message=(
+                "inconclusive: detector coordinates use inconsistent "
+                f"dimensions {sorted(coord_dims)}; locality cannot be "
+                "established reliably, so no temporal span was measured."
+            ),
+            counter_example=(
+                f"inconsistent coordinate dimensions: {sorted(coord_dims)}"
+            ),
+            counter_example_data={"coordinate_dimensions": sorted(coord_dims)},
+        )
+
+    violations: list[str] = []
+    examined = 0
+    unexamined = 0
+    any_in_scope = False
+    for mech in _repeat_local_mechanisms(model):
+        detectors = sorted(mech.detectors)
+        if len(detectors) < 2 or len(detectors) > max_weight:
+            continue
+        any_in_scope = True
+        coords = [model.detector_coords.get(d) for d in detectors]
+        present_coords = [c for c in coords if c]
+        if len(present_coords) != len(coords):
+            unexamined += 1
+            continue
+        if any(
+            not all(
+                isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(v)
+                for v in c
+            )
+            for c in present_coords
+        ):
+            unexamined += 1
+            continue
+        spatial_parts: list[tuple[float, ...]] = []
+        times: list[float] = []
+        ok = True
+        for c in present_coords:
+            idx = round_axis if round_axis >= 0 else len(c) + round_axis
+            if idx < 0 or idx >= len(c):
+                ok = False
+                break
+            sp = tuple(c[i] for i in range(len(c)) if i != idx)
+            if len(sp) < 2:
+                ok = False
+                break
+            spatial_parts.append(sp)
+            times.append(c[idx])
+        if not ok:
+            # Dimension mismatch: locality cannot be established, but it is
+            # not "missing" coords, so it does not count toward
+            # partial-coverage inconclusiveness.
+            continue
+        examined += 1
+        spatials = [
+            _spatial_distance(spatial_parts[i], spatial_parts[j])
+            for i in range(len(spatial_parts))
+            for j in range(i + 1, len(spatial_parts))
+        ]
+        if any(
+            s is None or not math.isfinite(s) or s > max_spatial_distance
+            for s in spatials
+        ):
+            continue
+        span = max(times) - min(times)
+        if span > max_span:
+            det_str = " ".join(f"D{d}" for d in detectors)
+            max_spatial = max(s for s in spatials if s is not None)
+            violations.append(
+                f"error({mech.probability}) {det_str} has "
+                f"spatial distance {max_spatial:g} and temporal span {span:g} "
+                f"(max allowed: {max_span})"
+            )
+
+    disclosure, too_partial = _coverage_disclosure(examined, unexamined)
+    if examined == 0 and unexamined == 0 and any_in_scope:
+        return PropertyResult(
+            name="hook_errors",
+            passed=False,
+            severity="warning",
+            status="skipped",
+            message=(
+                "skipped: no mechanism had all endpoints with at least "
+                "three detector coordinates; locality cannot be established."
+            ),
+            counter_example="skipped: no mechanism had all endpoints with at least three detector coordinates",
+            counter_example_data={
+                "reason": "insufficient_coords",
+                "examined": examined,
+                "unexamined": unexamined,
+            },
+        )
+    if violations:
+        return PropertyResult(
+            name="hook_errors",
+            passed=False,
+            severity="warning",
+            message=(
+                f"Found {len(violations)} local hook error(s) "
+                f"(weights 2..{max_weight})." + disclosure
+            ),
+            counter_example="; ".join(violations[:max_shown])
+            + (
+                f" (and {len(violations) - max_shown} more)"
+                if len(violations) > max_shown
+                else ""
+            ),
+            counter_example_data={
+                "mechanisms": violations,
+                "examined": examined,
+                "unexamined": unexamined,
+                "max_weight": max_weight,
+            },
+        )
+
+    if too_partial:
+        return _inconclusive_coverage_result("hook_errors", examined, unexamined)
+
+    return PropertyResult(
+        name="hook_errors",
+        passed=True,
+        severity="warning",
+        message=f"No local hook errors detected (weights 2..{max_weight})."
+        + disclosure,
+    )
+
+
+def check_temporal_span(
+    model: ErrorModel,
+    max_span: int = 1,
+    max_shown: int = _MAX_SHOWN,
+    round_axis: int = -1,
+) -> PropertyResult:
+    """Flag long temporal spans whose endpoints are both in the bulk.
+
+    The global minimum and maximum detector times define boundary rounds. A
+    mechanism is checked only when all of its coordinated detectors lie strictly
+    between those rounds; boundary-touching mechanisms are intentionally skipped.
+    Missing coordinates and mechanisms with fewer than two coordinated detectors
+    are skipped. A DEM that declares no coordinates, or fewer than three
+    coordinate rounds, yields an explicit ``skipped`` result — never a pass.
+    This warning is incomplete by design and depends on the DEM's coordinate
+    convention. With two coordinate components the last one is assumed to be
+    time (Stim's repetition-code convention); a spatial-only two-dimensional
+    DEM has no time axis and cannot be distinguished from a (space, time)
+    model, so this check should not be applied to it.
+
+    Property: every checked bulk mechanism has temporal span <= ``max_span``.
+    """
+    if isinstance(max_span, bool) or not isinstance(max_span, int) or max_span < 0:
+        return PropertyResult(
+            name="temporal_span",
+            passed=False,
+            severity="warning",
+            status="skipped",
+            message=(
+                "skipped: max_span must be a non-negative integer "
+                f"(got {max_span!r})."
+            ),
+            counter_example=f"invalid max_span: {max_span!r}",
+            counter_example_data={"max_span": max_span},
+        )
+    if isinstance(round_axis, bool) or not isinstance(round_axis, int):
+        return PropertyResult(
+            name="temporal_span",
+            passed=False,
+            severity="warning",
+            status="skipped",
+            message=(
+                "skipped: round_axis must be an integer " f"(got {round_axis!r})."
+            ),
+            counter_example=f"invalid round_axis: {round_axis!r}",
+            counter_example_data={"round_axis": round_axis},
+        )
+    if not model.detector_coords:
+        return PropertyResult(
+            name="temporal_span",
+            passed=False,
+            severity="warning",
+            status="skipped",
+            message=(
+                "skipped: no detector coordinates are declared; the bulk "
+                "rounds cannot be identified, so no span was measured."
+            ),
+            counter_example="skipped: no detector coordinates declared; bulk rounds cannot be identified",
+            counter_example_data={"reason": "no_detector_coords"},
+        )
+
+    coord_dims = {len(c) for c in model.detector_coords.values() if c}
+    if len(coord_dims) > 1:
+        return PropertyResult(
+            name="temporal_span",
+            passed=False,
+            severity="warning",
+            status="inconclusive",
+            message=(
+                "inconclusive: detector coordinates use inconsistent "
+                f"dimensions {sorted(coord_dims)}; the bulk rounds cannot be "
+                "identified reliably, so no span was measured."
+            ),
+            counter_example=(
+                f"inconsistent coordinate dimensions: {sorted(coord_dims)}"
+            ),
+            counter_example_data={"coordinate_dimensions": sorted(coord_dims)},
+        )
+
+    # A bulk boundary is only trustworthy when every detector that could define
+    if isinstance(max_shown, bool) or not isinstance(max_shown, int) or max_shown < 1:
+        return _invalid_max_shown_result("temporal_span", max_shown)
+
+    # A bulk boundary is only trustworthy when every detector that could define
+    # it is actually coordinated. A declared detector without coordinates that
+    # never appears in a mechanism must not be able to move that boundary later
+    # by gaining a coordinate (see C3).
+    flat = model.flattened()
+    declared_detectors = _declared_detector_ids(model, flat)
+    mechanism_endpoints = {d for mech in flat for d in mech.detectors}
+    uncoordinated_boundary = [
+        d
+        for d in sorted(declared_detectors)
+        if not model.detector_coords.get(d)
+        or any(
+            not isinstance(v, (int, float))
+            or isinstance(v, bool)
+            or not math.isfinite(v)
+            for v in model.detector_coords[d]
+        )
+    ]
+    if uncoordinated_boundary:
+        return PropertyResult(
+            name="temporal_span",
+            passed=False,
+            severity="error",
+            status="inconclusive",
+            message=(
+                "inconclusive: boundary rounds cannot be established reliably "
+                "because declared detector(s) lack coordinates: "
+                + ", ".join(f"D{d}" for d in uncoordinated_boundary)
+                + "."
+            ),
+            counter_example=(
+                "uncoordinated boundary detector(s): "
+                + ", ".join(f"D{d}" for d in uncoordinated_boundary)
+            ),
+            counter_example_data={
+                "uncoordinated_boundary_detectors": uncoordinated_boundary
+            },
+        )
+
+    times = []
+    for detector in sorted(declared_detectors):
+        coords = model.detector_coords.get(detector)
+        if not coords:
+            continue
+        idx = round_axis if round_axis >= 0 else len(coords) + round_axis
+        if idx < 0 or idx >= len(coords):
+            continue
+        times.append(coords[idx])
+    if len(set(times)) < 3:
+        return PropertyResult(
+            name="temporal_span",
+            passed=False,
+            severity="warning",
+            status="skipped",
+            message=(
+                "skipped: fewer than three coordinate rounds are declared; "
+                "boundary rounds cannot be separated from bulk rounds."
+            ),
+            counter_example="skipped: fewer than three coordinate rounds declared; boundary rounds cannot be separated from bulk rounds",
+            counter_example_data={
+                "reason": "insufficient_rounds",
+                "round_count": len(set(times)),
+            },
+        )
+    boundary_min, boundary_max = min(times), max(times)
+    violations: list[str] = []
+    examined = 0
+    unexamined = 0
+    any_in_scope = False
+    for mech in _repeat_local_mechanisms(model):
+        if len(mech.detectors) < 2:
+            continue  # no span is possible for a single-detector mechanism
+        coords = [
+            model.detector_coords[d]
+            for d in mech.detectors
+            if d in model.detector_coords and model.detector_coords[d]
+        ]
+        if any(
+            not all(
+                isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(v)
+                for v in c
+            )
+            for c in coords
+        ):
+            unexamined += 1
+            continue
+        if len(coords) < 2 or len(coords) != len(mech.detectors):
+            unexamined += 1
+            continue
+        mech_times = []
+        ok = True
+        for c in coords:
+            idx = round_axis if round_axis >= 0 else len(c) + round_axis
+            if idx < 0 or idx >= len(c):
+                ok = False
+                break
+            mech_times.append(c[idx])
+        if not ok or len(mech_times) < 2:
+            unexamined += 1
+            continue
+        examined += 1
+        if any(t <= boundary_min or t >= boundary_max for t in mech_times):
+            continue
+        span = max(mech_times) - min(mech_times)
+        if span > max_span:
+            detectors = " ".join(f"D{d}" for d in sorted(mech.detectors))
+            violations.append(
+                f"error({mech.probability}) {detectors} has bulk temporal "
+                f"span {span:g} (max allowed: {max_span})"
+            )
+
+    disclosure, too_partial = _coverage_disclosure(examined, unexamined)
+    if violations:
+        return PropertyResult(
+            name="temporal_span",
+            passed=False,
+            severity="warning",
+            message=(
+                f"Found {len(violations)} bulk mechanism(s) with excessive temporal span."
+                + disclosure
+            ),
+            counter_example="; ".join(violations[:max_shown])
+            + (
+                f" (and {len(violations) - max_shown} more)"
+                if len(violations) > max_shown
+                else ""
+            ),
+            counter_example_data={
+                "mechanisms": violations,
+                "examined": examined,
+                "unexamined": unexamined,
+            },
+        )
+
+    if too_partial:
+        return _inconclusive_coverage_result("temporal_span", examined, unexamined)
+
+    return PropertyResult(
+        name="temporal_span",
+        passed=True,
+        severity="warning",
+        message=(
+            f"All checked bulk mechanisms have temporal span ≤ {max_span}." + disclosure
+        ),
+    )
+
+
+def check_gauge_detectors(
+    model: ErrorModel, tol: float = 1e-6, max_shown: int = _MAX_SHOWN
+) -> PropertyResult:
+    """Flag mechanisms with probability ≈ 0.5 that flip no logical observable.
+
+    Such mechanisms are a DEM warning signature (a mechanism with probability
+    approximately 0.5 and no observable flip): they fire randomly on every shot
+    and carry no error information. This is a structural warning signature, not
+    proof of physical gauge semantics; MWPM may treat them as highly likely
+    errors, affecting matching.
+
+    This is intentional in subsystem codes (e.g. Bacon-Shor) — use
+    allow_gauge_detectors in Stim when building such circuits. Finding them
+    unexpectedly in a stabiliser-code DEM indicates a circuit construction bug.
+
+    Property: ∀m ∈ mechanisms, (|p(m) − 0.5| ≤ tol ∧ obs(m) = ∅) → det(m) = ∅
+    (no mechanism with probability ≈ 0.5 and no observable flip).
+    """
+    if (
+        isinstance(tol, bool)
+        or not isinstance(tol, (int, float))
+        or tol < 0
+        or not math.isfinite(tol)
+    ):
+        return PropertyResult(
+            name="gauge_detectors",
+            passed=False,
+            severity="warning",
+            status="skipped",
+            message=(
+                "skipped: tol must be a finite non-negative number " f"(got {tol!r})."
+            ),
+            counter_example=f"invalid tol: {tol!r}",
+            counter_example_data={"tol": tol},
+        )
+
+    if isinstance(max_shown, bool) or not isinstance(max_shown, int) or max_shown < 1:
+        return _invalid_max_shown_result("gauge_detectors", max_shown)
+
+    offenders: list[str] = []
+    for mech in model.flattened():
+        if (
+            abs(mech.probability - 0.5) <= tol
+            and len(mech.observables) == 0
+            and mech.detectors
+        ):
+            targets = " ".join(f"D{d}" for d in sorted(mech.detectors))
+            offenders.append(f"error({mech.probability}) {targets}")
+
+    if offenders:
+        shown = offenders[:max_shown]
+        counter = "; ".join(shown)
+        if len(offenders) > max_shown:
+            counter += f" (and {len(offenders) - max_shown} more)"
+        return PropertyResult(
+            name="gauge_detectors",
+            passed=False,
+            severity="warning",
+            message=(
+                f"Found {len(offenders)} mechanism(s) with probability ≈ 0.5 and no "
+                f"observable flip. These are gauge detector events: they fire randomly "
+                f"on every shot and carry no error information. MWPM will treat them as "
+                f"highly likely errors, corrupting matching. Expected in subsystem "
+                f"(e.g. Bacon-Shor) codes; a bug in stabiliser codes."
+            ),
+            counter_example=counter,
+            counter_example_data={"mechanisms": offenders},
+        )
+
+    return PropertyResult(
+        name="gauge_detectors",
+        passed=True,
+        severity="warning",
+        message="No gauge detector events detected (no mechanisms with probability ≈ 0.5 and no observable flip).",
     )
 
 
@@ -1767,6 +3201,11 @@ LOCAL_CHECKS: dict[str, CheckFn] = {
     "correctability": check_correctability,
     "null_mechanism": check_null_mechanism,
     "high_probability_mechanisms": check_high_probability_mechanisms,
+    "mechanism_arity": check_mechanism_arity,
+    "linear_independence": check_linear_independence,
+    "hook_errors": check_hook_errors,
+    "temporal_span": check_temporal_span,
+    "gauge_detectors": check_gauge_detectors,
 }
 
 # Global checks: topological properties of the assembled decoding graph. These
@@ -1779,3 +3218,12 @@ GLOBAL_CHECKS: dict[str, CheckFn] = {
 # ALL_CHECKS is the public registry used by emlint.check() and the CLI; it is
 # the union of the local and global check families.
 ALL_CHECKS = {**LOCAL_CHECKS, **GLOBAL_CHECKS}
+
+# Decoder-family-specific checks stay available through `--check NAME` and
+# profile selection, but are not part of the default battery. `mechanism_arity`
+# only states a compatibility property under a graphlike-decoder assumption;
+# running it on hyperedge-native DEMs by default warns on correct models.
+OPT_IN_CHECKS = frozenset({"mechanism_arity"})
+DEFAULT_CHECKS = {
+    name: check for name, check in ALL_CHECKS.items() if name not in OPT_IN_CHECKS
+}

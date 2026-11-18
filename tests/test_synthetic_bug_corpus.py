@@ -60,10 +60,40 @@ _SYNTHETIC_BUGS = [
         id="connectivity",
     ),
     pytest.param(
+        "undecomposed hyperedge",
+        "error(0.1) D0 D1 D2\ndetector D0\ndetector D1\ndetector D2",
+        "mechanism_arity",
+        id="mechanism_arity",
+    ),
+    pytest.param(
         "imbalanced observable distances",
         "error(0.1) L0\nerror(0.1) D0\nerror(0.1) D0 L1\ndetector D0",
         "boundary_symmetry",
         id="boundary_symmetry",
+    ),
+    pytest.param(
+        "dependent observables",
+        "error(0.1) D0 L0 L1\ndetector D0",
+        "linear_independence",
+        id="linear_independence",
+    ),
+    pytest.param(
+        "gauge detector event",
+        "error(0.5) D0\ndetector D0",
+        "gauge_detectors",
+        id="gauge_detectors",
+    ),
+    pytest.param(
+        "local hook error",
+        "error(0.1) D0 D1\ndetector(0,0,0) D0\ndetector(1,0,2) D1",
+        "hook_errors",
+        id="hook_errors",
+    ),
+    pytest.param(
+        "long bulk temporal span",
+        "error(0.1) D1 D2\ndetector(0,0,0) D0\ndetector(0,0,1) D1\ndetector(0,0,3) D2\ndetector(0,0,4) D3",
+        "temporal_span",
+        id="temporal_span",
     ),
 ]
 
@@ -73,7 +103,7 @@ def test_synthetic_bug_corpus_kills_mutation(
     bug_name: str, dem_text: str, expected_check: str
 ) -> None:
     """Each minimal injected defect is caught by its intended production check."""
-    report = emlint.check(dem_text)
+    report = emlint.check(dem_text, checks=emlint.ALL_CHECKS)
     failures = {result.name for result in report.results if not result.passed}
 
     assert expected_check in failures, (
@@ -82,6 +112,7 @@ def test_synthetic_bug_corpus_kills_mutation(
     )
 
     result = next(result for result in report.results if result.name == expected_check)
+    assert result.status == "verdict"
     assert result.counter_example is not None
     assert result.counter_example_data is not None
 

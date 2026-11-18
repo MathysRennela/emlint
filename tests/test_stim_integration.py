@@ -1,7 +1,8 @@
 """Integration tests: full pipeline from stim → emlint.check().
 
-These tests exercise the real stim dependency end-to-end and are therefore
-separated from the unit tests.  They require a working stim installation.
+These tests exercise the real stim dependency end-to-end. stim is a hard
+runtime dependency (stim >= 1.14 in pyproject.toml), so no skip gate is
+needed — if stim is missing the whole suite cannot run.
 """
 
 from __future__ import annotations
@@ -16,6 +17,13 @@ import stim
 
 import emlint
 from emlint.report import Report
+from emlint.checks import check_gauge_detectors, check_mechanism_arity
+
+try:
+    from experimental.checks import check_decomposed_hyperedge_consistency
+except ImportError:  # pragma: no cover - experimental package is dev-only
+    check_decomposed_hyperedge_consistency = None
+from emlint.frontends import from_stim_dem
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -295,7 +303,10 @@ _EXPECTED_WARNINGS: dict[tuple[str, int, bool], set[str]] = {
     ("repetition_code:memory", 5, True): {"duplicates"},
     ("repetition_code:memory", 7, True): {"duplicates"},
     ("color_code:memory_xyz", 3, False): {"correctability"},
-    ("color_code:memory_xyz", 3, True): {"duplicates", "correctability"},
+    ("color_code:memory_xyz", 3, True): {
+        "duplicates",
+        "correctability",
+    },
 }
 
 # Known error-severity violations. Correctability is warning-level because
@@ -361,7 +372,9 @@ def test_false_positive_audit(task, distance, rounds, decompose):
 
     # --- Soft rule: warning profile matches the known-good inventory -------------
     actual_warnings = {
-        r.name for r in report.results if not r.passed and r.severity == "warning"
+        r.name
+        for r in report.results
+        if r.status == "verdict" and not r.passed and r.severity == "warning"
     }
     expected_warnings = _EXPECTED_WARNINGS.get((task, distance, decompose), set())
     assert actual_warnings == expected_warnings, (
@@ -421,3 +434,47 @@ def test_correctability_passes_on_decomposed_surface_code():
     report = emlint.check(dem)
     correctability = next(r for r in report.results if r.name == "correctability")
     assert correctability.passed
+
+
+@pytest.mark.skipif(
+    check_decomposed_hyperedge_consistency is None,
+    reason="experimental package is unavailable in this installation",
+)
+@pytest.mark.parametrize("distance", [3, 5])
+def test_decomposed_hyperedge_consistency_on_stim_decomposed_dem(distance: int):
+    """A real Stim-generated decomposed DEM (surface code, d=3/5) must satisfy
+    the structural consistency check: every ^-separated mechanism's merged
+    detector/observable sets must equal the parity/XOR of its components."""
+    dem = _make_dem(
+        "surface_code:rotated_memory_z", distance=distance, rounds=3, decompose=True
+    )
+    model = from_stim_dem(dem)
+    result = check_decomposed_hyperedge_consistency(model)
+    assert result.passed
+    assert result.severity == "warning"
+
+
+@pytest.mark.parametrize("distance", [3, 5])
+def test_gauge_detectors_on_stim_surface_code(distance: int):
+    """A real Stim-generated surface-code DEM (d=3/5) must pass gauge_detectors:
+    no mechanism has probability ≈ 0.5 with no logical observable flip."""
+    dem = _make_dem(
+        "surface_code:rotated_memory_z", distance=distance, rounds=3, decompose=True
+    )
+    model = from_stim_dem(dem)
+    result = check_gauge_detectors(model)
+    assert result.passed
+    assert result.severity == "warning"
+
+
+@pytest.mark.parametrize("distance", [3, 5])
+def test_mechanism_arity_on_stim_surface_code(distance: int):
+    """A real Stim-generated surface-code DEM (d=3/5) must pass mechanism_arity
+    at the default threshold: Stim decomposes errors so components stay graphlike."""
+    dem = _make_dem(
+        "surface_code:rotated_memory_z", distance=distance, rounds=3, decompose=True
+    )
+    model = from_stim_dem(dem)
+    result = check_mechanism_arity(model)
+    assert result.passed
+    assert result.severity == "warning"

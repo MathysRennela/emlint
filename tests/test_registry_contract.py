@@ -1,3 +1,11 @@
+"""Registry and output-contract tests for ALL_CHECKS.
+
+These tests do not exercise any individual check's logic; they enforce the
+registry contract (result.name matches the registry key, severity/hint/
+counter-example conventions, check signatures) that every production check
+must satisfy regardless of its property.
+"""
+
 from __future__ import annotations
 
 import inspect
@@ -7,10 +15,15 @@ import pytest
 
 import emlint
 from emlint import _ReadOnlyModelView
-from emlint.checks import ALL_CHECKS
+from emlint.checks import ALL_CHECKS, DEFAULT_CHECKS
 from emlint.model import ErrorMechanism, ErrorModel
 from emlint.report import PropertyResult
 from helpers import _mech, _model
+
+
+def test_default_battery_excludes_only_documented_opt_in_checks():
+    assert set(ALL_CHECKS) - set(DEFAULT_CHECKS) == {"mechanism_arity"}
+    assert set(DEFAULT_CHECKS) <= set(ALL_CHECKS)
 
 
 @pytest.mark.parametrize("name, check_fn", ALL_CHECKS.items())
@@ -85,6 +98,36 @@ def test_registered_check_reports_counterexamples_on_failure(
             set(),
             [ErrorMechanism(0.4, frozenset({0}), frozenset())],
         ),
+        "mechanism_arity": ErrorModel(
+            set(),
+            set(),
+            [ErrorMechanism(0.1, frozenset({0, 1, 2}), frozenset())],
+        ),
+        "linear_independence": ErrorModel(
+            {0},
+            {0, 1},
+            [ErrorMechanism(0.1, frozenset({0}), frozenset({0, 1}))],
+        ),
+        "hook_errors": ErrorModel(
+            {0, 1},
+            set(),
+            [ErrorMechanism(0.1, frozenset({0, 1}), frozenset())],
+            detector_coords={
+                0: (0.0, 0.0, 0.0),
+                1: (1.0, 0.0, 2.0),
+            },
+        ),
+        "temporal_span": ErrorModel(
+            {0, 1, 2, 3},
+            set(),
+            [ErrorMechanism(0.1, frozenset({1, 2}), frozenset())],
+            detector_coords={
+                0: (0.0, 0.0, 0.0),
+                1: (0.0, 0.0, 1.0),
+                2: (0.0, 0.0, 3.0),
+                3: (0.0, 0.0, 4.0),
+            },
+        ),
         "connectivity": ErrorModel(
             {0, 1},
             {0},
@@ -101,6 +144,11 @@ def test_registered_check_reports_counterexamples_on_failure(
                 ErrorMechanism(0.1, frozenset({0}), frozenset()),
                 ErrorMechanism(0.1, frozenset({0}), frozenset({1})),
             ],
+        ),
+        "gauge_detectors": ErrorModel(
+            {0},
+            set(),
+            [ErrorMechanism(0.5, frozenset({0}), frozenset())],
         ),
     }
     result = check_fn(cases[name])
@@ -157,6 +205,36 @@ def test_registered_check_hint_contract(name: str, check_fn: Callable) -> None:
             set(),
             [ErrorMechanism(0.4, frozenset({0}), frozenset())],
         ),
+        "mechanism_arity": ErrorModel(
+            set(),
+            set(),
+            [ErrorMechanism(0.1, frozenset({0, 1, 2}), frozenset())],
+        ),
+        "linear_independence": ErrorModel(
+            {0},
+            {0, 1},
+            [ErrorMechanism(0.1, frozenset({0}), frozenset({0, 1}))],
+        ),
+        "hook_errors": ErrorModel(
+            {0, 1},
+            set(),
+            [ErrorMechanism(0.1, frozenset({0, 1}), frozenset())],
+            detector_coords={
+                0: (0.0, 0.0, 0.0),
+                1: (1.0, 0.0, 2.0),
+            },
+        ),
+        "temporal_span": ErrorModel(
+            {0, 1, 2, 3},
+            set(),
+            [ErrorMechanism(0.1, frozenset({1, 2}), frozenset())],
+            detector_coords={
+                0: (0.0, 0.0, 0.0),
+                1: (0.0, 0.0, 1.0),
+                2: (0.0, 0.0, 3.0),
+                3: (0.0, 0.0, 4.0),
+            },
+        ),
         "connectivity": ErrorModel(
             {0, 1},
             {0},
@@ -173,6 +251,11 @@ def test_registered_check_hint_contract(name: str, check_fn: Callable) -> None:
                 ErrorMechanism(0.1, frozenset({0}), frozenset()),
                 ErrorMechanism(0.1, frozenset({0}), frozenset({1})),
             ],
+        ),
+        "gauge_detectors": ErrorModel(
+            {0},
+            set(),
+            [ErrorMechanism(0.5, frozenset({0}), frozenset())],
         ),
     }
     result = check_fn(cases[name])
@@ -195,14 +278,30 @@ def test_passing_result_has_no_hint(name: str, check_fn: Callable) -> None:
 def test_validate_check_signature(check_fn: Callable) -> None:
     sig = inspect.signature(check_fn)
     params = list(sig.parameters.values())
-    assert params[0].name == "model"
-    assert len(params) == 2
-    assert params[1].name in {
+    _ALLOWED_SECOND_PARAMS = {
         "max_shown",
         "threshold",
         "single_decoding_graph",
         "max_imbalance",
+        "max_check_weight",
+        "expected_redundancy",
+        "max_span",
+        "max_spatial_distance",
+        "max_weight",
+        "round_axis",
+        "tol",
     }
+    _ALLOWED_THIRD_PARAMS = {
+        "allow_erasure",
+        "flag_mixed_decompositions",
+        "declared_profile",
+        "allow_dependent_observables",
+    }
+    assert params[0].name == "model"
+    assert params[1].name in _ALLOWED_SECOND_PARAMS
+    assert len(params) <= 6
+    for p in params[2:]:
+        assert p.name in _ALLOWED_THIRD_PARAMS or p.name in _ALLOWED_SECOND_PARAMS
 
 
 # ---------------------------------------------------------------------------
