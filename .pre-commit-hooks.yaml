@@ -1,0 +1,21 @@
+# `emlint check` lints one source per invocation (multi-target CLI is #124), so
+# each hook runs it once per staged file and fails if any invocation fails.
+- id: emlint
+  name: emlint DEM static check
+  description: Run emlint static checks on Stim Detector Error Model (.dem) files
+  entry: python -c "import subprocess, sys; sys.exit(max([subprocess.call(['emlint', 'check', f]) for f in sys.argv[1:]], default=0))"
+  language: python
+  types: [file]
+  files: \.dem$
+  pass_filenames: true
+  require_serial: true
+
+- id: emlint-errors-only
+  name: emlint DEM static check (errors only)
+  description: Run emlint static checks failing only on error-severity findings or unlintable inputs
+  entry: python -c "import subprocess, sys; sys.exit(max([subprocess.call(['emlint', 'check', '--severity', 'error', f]) for f in sys.argv[1:]], default=0))"
+  language: python
+  types: [file]
+  files: \.dem$
+  pass_filenames: true
+  require_serial: true

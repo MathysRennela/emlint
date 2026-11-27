@@ -1,0 +1,131 @@
+name: emlint DEM Check
+description: Static linter for Stim Detector Error Models (DEMs) with SARIF Code Scanning upload and PR summary
+author: Mathys Rennela
+
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  source:
+    description: Path to a .dem file (or raw DEM text) to lint
+    required: true
+  profile:
+    description: Optional emlint profile (e.g. strict-dem, graphlike, surface-code-circuit, subsystem-code)
+    required: false
+    default: ""
+  only:
+    description: Comma-separated list of checks to run exclusively
+    required: false
+    default: ""
+  ignore:
+    description: Comma-separated list of checks to exclude
+    required: false
+    default: ""
+  severity:
+    description: Minimum severity to display and gate on (error, warning, info)
+    required: false
+    default: warning
+  context:
+    description: Newline-separated KEY=VALUE entries passed via --context
+    required: false
+    default: ""
+  sarif-file:
+    description: Path where SARIF output is written when upload-sarif is enabled
+    required: false
+    default: emlint-results.sarif
+  upload-sarif:
+    description: Upload SARIF report to GitHub Code Scanning (true/false)
+    required: false
+    default: "true"
+  emlint-version:
+    description: Optional emlint version specifier (e.g. ==0.2.6); empty installs latest PyPI release
+    required: false
+    default: ""
+  python-version:
+    description: Python version to set up
+    required: false
+    default: "3.12"
+
+outputs:
+  exit-code:
+    description: Stable emlint exit code (0=pass, 1=errors, 2=warnings/inconclusive, 3=unlintable/invalid config)
+    value: ${{ steps.run-emlint.outputs.exit-code }}
+  sarif-file:
+    description: Path to the generated SARIF file
+    value: ${{ inputs.sarif-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install emlint
+      shell: bash
+      run: |
+        python -m pip install --upgrade pip
+        if [ -n "${{ inputs.emlint-version }}" ]; then
+          python -m pip install "emlint${{ inputs.emlint-version }}"
+        else
+          python -m pip install emlint
+        fi
+
+    - name: Run emlint check
+      id: run-emlint
+      shell: bash
+      env:
+        EMLINT_SOURCE: ${{ inputs.source }}
+        EMLINT_PROFILE: ${{ inputs.profile }}
+        EMLINT_ONLY: ${{ inputs.only }}
+        EMLINT_IGNORE: ${{ inputs.ignore }}
+        EMLINT_SEVERITY: ${{ inputs.severity }}
+        EMLINT_CONTEXT: ${{ inputs.context }}
+        EMLINT_SARIF_FILE: ${{ inputs.sarif-file }}
+        EMLINT_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+      run: |
+        set +e
+        ARGS=(check "$EMLINT_SOURCE" --severity "$EMLINT_SEVERITY")
+        if [ -n "$EMLINT_PROFILE" ]; then
+          ARGS+=(--profile "$EMLINT_PROFILE")
+        fi
+        if [ -n "$EMLINT_ONLY" ]; then
+          ARGS+=(--only "$EMLINT_ONLY")
+        fi
+        if [ -n "$EMLINT_IGNORE" ]; then
+          ARGS+=(--ignore "$EMLINT_IGNORE")
+        fi
+        while IFS= read -r entry; do
+          if [ -n "$entry" ]; then
+            ARGS+=(--context "$entry")
+          fi
+        done <<< "$EMLINT_CONTEXT"
+
+        emlint "${ARGS[@]}" --format text
+        TEXT_RC=$?
+
+        if [ "$EMLINT_UPLOAD_SARIF" = "true" ]; then
+          emlint "${ARGS[@]}" --format sarif > "$EMLINT_SARIF_FILE" || true
+        fi
+
+        echo "exit-code=$TEXT_RC" >> "$GITHUB_OUTPUT"
+
+        {
+          echo "## emlint Summary"
+          echo ""
+          echo "| Field | Value |"
+          echo "|---|---|"
+          echo "| Source | \`$EMLINT_SOURCE\` |"
+          echo "| Severity gate | \`$EMLINT_SEVERITY\` |"
+          echo "| Exit code | \`$TEXT_RC\` (0=pass, 1=error, 2=warning/inconclusive, 3=input/config error) |"
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        exit "$TEXT_RC"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: always() && inputs.upload-sarif == 'true' && hashFiles(inputs.sarif-file) != ''
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
