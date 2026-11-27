@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+      - "!v*-dev"   # GitHub-only dev releases never reach PyPI
 
 jobs:
   build:
@@ -46,6 +47,8 @@ jobs:
 
   publish:
     needs: [build, test]
+    # Second gate: never upload a -dev tag, even if the trigger filter changes.
+    if: ${{ !endsWith(github.ref_name, '-dev') }}
     runs-on: ubuntu-latest
 
     environment:
