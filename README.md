@@ -28,6 +28,10 @@ The DEM checks ship with emlint. Circuit input is an opt-in prototype mode;
 circuit findings are separate from the default DEM battery and do not certify
 circuit correctness.
 
+> **Versions:** v0.2.5 is the latest stable version on PyPI, so `pip install emlint`
+> installs it. Later v0.2.x versions are published on GitHub only. To install one,
+> use its tag, for example `pip install git+https://github.com/MathysRennela/emlint@v0.2.6`.
+
 ## Why emlint?
 
 - **Catch DEM bugs before the expensive simulation.** A silent DEM bug can
