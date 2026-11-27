@@ -30,7 +30,7 @@ circuit correctness.
 
 > **Versions:** v0.2.5 is the latest stable version on PyPI, so `pip install emlint`
 > installs it. Later v0.2.x versions are published on GitHub only. To install one,
-> use its tag, for example `pip install git+https://github.com/MathysRennela/emlint@v0.2.6`.
+> use its tag, for example `pip install git+https://github.com/MathysRennela/emlint@v0.2.6-dev`.
 
 ## Why emlint?
 
