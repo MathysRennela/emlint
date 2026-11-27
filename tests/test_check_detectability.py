@@ -15,7 +15,6 @@ import hypothesis.strategies as st
 from emlint.checks import (
     _MAX_SHOWN,
     _iter_repeat_templates,
-    _shift_mechanism,
     check_detectability,
 )
 from emlint.model import ErrorModel
@@ -243,7 +242,7 @@ def test_passing_message_states_the_invariant():
 def test_repeat_shift_preserves_detector_ids_in_witness():
     """A violating mechanism inside an offset REPEAT block reports absolute IDs.
 
-    The witness is built with `_shift_mechanism`; a mutant that drops the shift
+    The witness is built with `ErrorMechanism.shifted`; a mutant that drops the shift
     (offset=None) would report the template's unshifted detector IDs.
     """
     from emlint.model import RepeatBlock
@@ -257,7 +256,7 @@ def test_repeat_shift_preserves_detector_ids_in_witness():
     # Violating mechanisms have no detectors, so the witness names the
     # observable; the structured data must still carry one entry per instance.
     assert result.counter_example_data["instance_count"] == 3
-    shifted = _shift_mechanism(body[0], 2)
+    shifted = body[0].shifted(2)
     assert shifted.detectors == frozenset()
 
 
@@ -304,10 +303,8 @@ def test_witness_preserves_decomposition_hints_with_shift():
         body=(mech,), count=2, detector_offset_per_iteration=10, absolute_start_offset=5
     )
     model = ErrorModel(set(range(30)), {0}, [block])
-    witness = _shift_mechanism(
-        _iter_repeat_templates(model)[0].mechanism,
-        _iter_repeat_templates(model)[0].absolute_start,
-    )
+    template = _iter_repeat_templates(model)[0]
+    witness = template.mechanism.shifted(template.absolute_start)
     assert witness.detectors == frozenset({6})
     assert witness.decomposition_hints == (
         (frozenset({6}), frozenset({0})),

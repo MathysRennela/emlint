@@ -987,3 +987,29 @@ def test_repeated_target_in_zero_count_repeat_is_ignored() -> None:
         error_mechanisms=[RepeatBlock((dead_mechanism,), count=0)],
     )
     assert check_duplicates(model).passed
+
+
+def test_zero_stride_repeat_matches_flattened_and_truncates_prob_list() -> None:
+    """Zero-stride repeat analytical path matches flattened p_eff and bounds text output."""
+    mech = _mech(0.01, frozenset({0, 1}), frozenset({0}))
+    rep = ErrorModel(
+        detectors={0, 1},
+        observables={0},
+        error_mechanisms=[
+            RepeatBlock((mech,), count=25, detector_offset_per_iteration=0)
+        ],
+    )
+    flat = ErrorModel(
+        detectors={0, 1},
+        observables={0},
+        error_mechanisms=[mech] * 25,
+    )
+    r_rep = assert_failed(check_duplicates(rep))
+    r_flat = assert_failed(check_duplicates(flat))
+    assert r_rep.severity == "warning"
+    assert r_rep.counter_example_data["signature_count"] == 1
+    assert len(r_rep.counter_example_data["mechanisms"]) == 25
+    assert r_rep.counter_example_data["groups"][0]["p_fused"] == pytest.approx(
+        r_flat.counter_example_data["groups"][0]["p_fused"], rel=1e-12
+    )
+    assert f"(+{25 - _MAX_SHOWN} more)" in r_rep.counter_example

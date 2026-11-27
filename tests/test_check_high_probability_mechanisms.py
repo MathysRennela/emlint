@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+from hypothesis import given
+import hypothesis.strategies as st
 import pytest
 
 from emlint.checks import check_high_probability_mechanisms
 from emlint.model import ErrorModel
 from helpers import _mech, _model, assert_failed
+
+# ---------------------------------------------------------------------------
+# Passing cases
+# ---------------------------------------------------------------------------
 
 
 def test_empty_model_passes():
@@ -24,6 +30,11 @@ def test_low_probability_passes():
 def test_at_threshold_passes():
     result = check_high_probability_mechanisms(_model(_mech(0.3)))
     assert result.passed
+
+
+# ---------------------------------------------------------------------------
+# Failing cases
+# ---------------------------------------------------------------------------
 
 
 def test_above_threshold_fails():
@@ -67,3 +78,28 @@ def test_allow_erasure_must_be_boolean():
     result = check_high_probability_mechanisms(_model(_mech(0.1)), allow_erasure="yes")
     assert result.status == "skipped"
     assert "allow_erasure must be a boolean" in result.message
+
+
+# ---------------------------------------------------------------------------
+# Hypothesis: property-based tests
+# ---------------------------------------------------------------------------
+
+
+@given(
+    p=st.floats(min_value=1e-4, max_value=0.3),
+    dets=st.frozensets(st.integers(0, 10), min_size=1),
+)
+def test_at_or_below_default_threshold_always_passes(p: float, dets: frozenset[int]):
+    result = check_high_probability_mechanisms(_model(_mech(p, dets)))
+    assert result.passed
+    assert result.counter_example is None
+
+
+@given(
+    p=st.floats(min_value=0.3001, max_value=0.5),
+    dets=st.frozensets(st.integers(0, 10), min_size=1),
+)
+def test_above_default_threshold_always_fails(p: float, dets: frozenset[int]):
+    result = assert_failed(check_high_probability_mechanisms(_model(_mech(p, dets))))
+    assert result.severity == "warning"
+    assert f"D{min(dets)}" in result.counter_example

@@ -7,7 +7,8 @@ paths.
 
 One exception: ``_boundary_symmetry_oracle`` reuses
 ``emlint.checks._observable_distances`` for the per-observable fault distances
-and applies its own independent symmetry judgment on top. Reimplementing the
+over its own independently built graphlike edge list (``^`` components as
+edges), and applies its own independent symmetry judgment on top. Reimplementing the
 BFS distance computation here would duplicate a nontrivial graph algorithm
 whose own bugs the oracle could not then detect; the symmetry predicate —
 the property under test — is fully independent.
@@ -25,6 +26,7 @@ from emlint.checks import (
     check_connectivity,
     check_correctability,
     check_detectability,
+    check_aggregate_noise_load,
     check_gauge_detectors,
     check_duplicates,
     check_high_probability_mechanisms,
@@ -44,6 +46,7 @@ _CHECKS = (
     check_connectivity,
     check_correctability,
     check_detectability,
+    check_aggregate_noise_load,
     check_gauge_detectors,
     check_duplicates,
     check_high_probability_mechanisms,
@@ -170,9 +173,25 @@ def _connectivity_oracle(model: ErrorModel) -> bool:
 
 
 def _boundary_symmetry_oracle(model: ErrorModel) -> bool:
+    # Fewer than two observables is an explicit skip, never a pass.
     if len(model.observables) < 2:
-        return True
-    distances = _observable_distances(model)
+        return False
+    # Decoder-facing graph: ^ components are edges; anything wider than two
+    # detectors without a graphlike decomposition makes the result inconclusive.
+    edges: list[ErrorMechanism] = []
+    for mech in model.flattened():
+        parts = (
+            [
+                ErrorMechanism(mech.probability, d, o)
+                for d, o in mech.decomposition_hints
+            ]
+            if mech.decomposition_hints
+            else [mech]
+        )
+        if any(len(part.detectors) > 2 for part in parts):
+            return False
+        edges.extend(parts)
+    distances = _observable_distances(model, flat=edges)
     if any(d is None for d in distances.values()):
         return False
     reachable = {obs: d for obs, d in distances.items() if d is not None}
@@ -235,6 +254,31 @@ def _hook_errors_oracle(model: ErrorModel) -> tuple[bool, str]:
 def _temporal_span_oracle(model: ErrorModel) -> tuple[bool, str]:
     # Stub: see _hook_errors_oracle; temporal-span is convention-dependent.
     return (False, "warning")
+
+
+def _aggregate_noise_load_oracle(mechanisms) -> bool:
+    for m in mechanisms:
+        if (
+            not math.isfinite(m.probability)
+            or m.probability < 0.0
+            or m.probability > 1.0
+        ):
+            return False
+    by_detector: dict[int, list[float]] = {}
+    for m in mechanisms:
+        seen: set[int] = set()
+        for d in m.detectors:
+            if d in seen:
+                seen.remove(d)
+            else:
+                seen.add(d)
+        for d in seen:
+            by_detector.setdefault(d, []).append(m.probability)
+    for probs in by_detector.values():
+        folded = 0.5 * (1.0 - math.prod(1.0 - 2.0 * p for p in probs)) if probs else 0.0
+        if folded > 0.5:
+            return False
+    return True
 
 
 def _oracle_results(model: ErrorModel) -> dict[str, tuple[bool, str]]:
@@ -309,6 +353,10 @@ def _oracle_results(model: ErrorModel) -> dict[str, tuple[bool, str]]:
                 )
                 for m in mechanisms
             ),
+            "warning",
+        ),
+        "aggregate_noise_load": (
+            _aggregate_noise_load_oracle(mechanisms),
             "warning",
         ),
         "hook_errors": _hook_errors_oracle(model),

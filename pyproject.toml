@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "emlint"
-version = "0.2.5"
+version = "0.2.6"
 description = "A static analysis tool for quantum error correction"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -30,6 +30,8 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Physics",
     "Topic :: Software Development :: Quality Assurance",
 ]
@@ -39,7 +41,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+test = ["pytest", "hypothesis", "black", "pytest-cov"]
 dev = ["pytest", "hypothesis", "black", "pytest-cov", "mutmut", "mkdocs-material"]
+typecheck = ["ty==0.0.107"]
+# qldpc powers the optional BP/OSD campaign in benchmarks/metrics_impact_followup.py (--qldpc-shots).
 benchmark = ["pytest", "hypothesis", "qldpc"]
 demo = ["jupytext", "nbmake", "ipykernel"]
 
@@ -61,7 +66,13 @@ line-length = 88
 target-version = ["py310"]
 
 [tool.coverage.run]
-omit = ["experimental/*", "tests/*"]
+# `tests/*` does not ship. `experimental/` also does not ship (the public
+# release copies only `emlint/`, `tests/`, and `docs/`), but it stays
+# *measured* here on purpose: omitting it hid real coverage gaps in the
+# experimental tier (e.g. the v0.2.6 distance MITM backend had an untested
+# large-DEM search path). Shipped-package coverage scope is enforced by the
+# `ignore` list in codecov.yml, not by dropping the files from measurement.
+omit = ["tests/*"]
 
 [project.scripts]
 emlint = "emlint.cli:main"

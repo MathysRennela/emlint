@@ -39,7 +39,7 @@ def test_registered_check_satisfies_result_contract(
     name: str, check_fn: Callable
 ) -> None:
     result = check_fn(ErrorModel(set(), set(), []))
-    assert result.severity in {"error", "warning"}
+    assert result.severity in {"error", "warning", "info"}
     if result.status != "verdict":
         # A skip is exit-neutral and explains itself in `message`; the
         # counter-example contract applies to failing verdicts only.
@@ -150,6 +150,11 @@ def test_registered_check_reports_counterexamples_on_failure(
             set(),
             [ErrorMechanism(0.5, frozenset({0}), frozenset())],
         ),
+        "aggregate_noise_load": ErrorModel(
+            {0},
+            set(),
+            [ErrorMechanism(0.6, frozenset({0}), frozenset())],
+        ),
     }
     result = check_fn(cases[name])
     assert not result.passed
@@ -157,7 +162,14 @@ def test_registered_check_reports_counterexamples_on_failure(
     assert result.counter_example_data is not None
 
 
-_HINT_CHECKS = ("detectability", "sensitivity", "duplicates", "correctability")
+_HINT_CHECKS = (
+    "detectability",
+    "sensitivity",
+    "duplicates",
+    "correctability",
+    "hook_errors",
+    "temporal_span",
+)
 
 
 @pytest.mark.parametrize("name, check_fn", ALL_CHECKS.items())
@@ -257,6 +269,11 @@ def test_registered_check_hint_contract(name: str, check_fn: Callable) -> None:
             set(),
             [ErrorMechanism(0.5, frozenset({0}), frozenset())],
         ),
+        "aggregate_noise_load": ErrorModel(
+            {0},
+            set(),
+            [ErrorMechanism(0.6, frozenset({0}), frozenset())],
+        ),
     }
     result = check_fn(cases[name])
     assert not result.passed
@@ -290,6 +307,7 @@ def test_validate_check_signature(check_fn: Callable) -> None:
         "max_weight",
         "round_axis",
         "tol",
+        "max_load",
     }
     _ALLOWED_THIRD_PARAMS = {
         "allow_erasure",

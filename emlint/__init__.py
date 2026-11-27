@@ -22,17 +22,19 @@ from emlint.checks import (
     check_probability_bounds,
     check_sensitivity,
 )
-from emlint.model import ErrorMechanism, ErrorModel, RepeatBlock
+from emlint.context import (
+    CONTEXT_SCHEMA_VERSION,
+    ContextSchema,
+    KNOWN_CONTEXT_KEYS,
+    parse_context,
+)
+from emlint.model import (
+    ErrorMechanism,
+    ErrorModel,
+    RepeatBlock,
+)
 from emlint.report import CheckFn, PropertyResult, Report, format_json, format_text
-from emlint.profiles import ContextValue
-
-_SCOPE_LOCAL_CHECKS = {
-    check_detectability,
-    check_probability_bounds,
-    check_observable_coverage,
-    check_sensitivity,
-    check_null_mechanism,
-}
+from emlint.profiles import ContextValue, Profile
 
 _CROSS_SCOPE_CHECKS = {
     check_duplicates,
@@ -41,56 +43,8 @@ _CROSS_SCOPE_CHECKS = {
 
 
 def _is_optimized_builtin(name: str, fn: CheckFn) -> bool:
-    """Return whether *fn* is an unwrapped built-in eligible for fast routing."""
-    return (
-        name in ALL_CHECKS
-        and fn is ALL_CHECKS[name]
-        and fn in (_SCOPE_LOCAL_CHECKS | _CROSS_SCOPE_CHECKS)
-    )
-
-
-def _parse_nonnegative_count(value: object, name: str) -> int | None:
-    """Parse exact integer context counts without truncating invalid values."""
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be a non-negative integer, not a boolean")
-    if isinstance(value, int):
-        count = value
-    elif isinstance(value, str):
-        try:
-            count = int(value)
-        except ValueError as exc:
-            raise ValueError(f"{name} must be a non-negative integer") from exc
-    else:
-        raise ValueError(f"{name} must be a non-negative integer")
-    if count < 0:
-        raise ValueError(f"{name} must be non-negative")
-    return count
-
-
-def _parse_detector_ids(value: object) -> frozenset[int] | None:
-    """Parse exact detector IDs from a context list or comma-separated value."""
-    if value is None:
-        return None
-    if isinstance(value, str):
-        raw_ids = [] if not value.strip() else value.split(",")
-    elif isinstance(value, (list, tuple)):
-        raw_ids = list(value)
-    else:
-        raise ValueError("expected_detector_ids must be a list of non-negative IDs")
-
-    ids: list[int] = []
-    for raw_id in raw_ids:
-        detector_id = _parse_nonnegative_count(raw_id, "expected_detector_ids entry")
-        if detector_id is None:
-            raise ValueError(
-                "expected_detector_ids entries must be non-negative integers"
-            )
-        ids.append(detector_id)
-    if len(ids) != len(set(ids)):
-        raise ValueError("expected_detector_ids must not contain duplicates")
-    return frozenset(ids)
+    """Return whether *fn* is an unwrapped read-only built-in eligible for shared-view routing."""
+    return name in ALL_CHECKS and fn is ALL_CHECKS[name]
 
 
 class _FlattenCache:
@@ -108,7 +62,7 @@ class _FlattenCache:
     def get(self) -> tuple[ErrorMechanism, ...]:
         """Compute the flat tuple once and return the shared immutable result."""
         if self._flat is None:
-            self._flat = tuple(self._model._flatten_unchecked())
+            self._flat = tuple(self._model._iter_flattened_unchecked())
         return self._flat
 
 
@@ -133,6 +87,8 @@ class _ReadOnlyModelView:
     circuit_generation_path: str | None
     circuit_converter: str | None
     circuit_converter_version: str | None
+    channel_spec: Mapping | None
+    allowed_rates: tuple[float, ...] | list[float] | None
     _source: ErrorModel
     _cache: _FlattenCache | None
     _validated: bool
@@ -153,6 +109,8 @@ class _ReadOnlyModelView:
             "circuit_generation_path",
             "circuit_converter",
             "circuit_converter_version",
+            "channel_spec",
+            "allowed_rates",
         }
     )
 
@@ -182,6 +140,24 @@ class _ReadOnlyModelView:
         object.__setattr__(self, "circuit_converter", model.circuit_converter)
         object.__setattr__(
             self, "circuit_converter_version", model.circuit_converter_version
+        )
+        object.__setattr__(
+            self,
+            "channel_spec",
+            (
+                MappingProxyType(dict(model.channel_spec))
+                if isinstance(model.channel_spec, Mapping)
+                else model.channel_spec
+            ),
+        )
+        object.__setattr__(
+            self,
+            "allowed_rates",
+            (
+                tuple(model.allowed_rates)
+                if isinstance(model.allowed_rates, (list, tuple))
+                else model.allowed_rates
+            ),
         )
         object.__setattr__(self, "_source", model)
         object.__setattr__(self, "_cache", cache)
@@ -221,26 +197,82 @@ def _defensive_model(
         error_mechanisms=list(mechanisms),
         detector_coords=dict(model.detector_coords),
         unknown_instructions=list(model.unknown_instructions),
+        channel_spec=(
+            dict(model.channel_spec)
+            if isinstance(model.channel_spec, Mapping)
+            else model.channel_spec
+        ),
+        allowed_rates=(
+            list(model.allowed_rates)
+            if isinstance(model.allowed_rates, (list, tuple))
+            else model.allowed_rates
+        ),
     )
 
 
 __all__ = [
     "ALL_CHECKS",
+    "CONTEXT_SCHEMA_VERSION",
     "DEFAULT_CHECKS",
+    "KNOWN_CONTEXT_KEYS",
     "CheckFn",
+    "ContextSchema",
     "ErrorModel",
     "Report",
     "check",
     "format_json",
     "format_text",
+    "parse_context",
 ]
+
+
+def _resolve_profile_checks(
+    checks: dict[str, CheckFn] | None, profile: str | None
+) -> tuple[dict[str, CheckFn], Profile | None]:
+    """Return the battery to run and the resolved profile (validating both)."""
+    if checks is None:
+        checks = DEFAULT_CHECKS
+
+    profile_obj = None
+    if profile is not None:
+        from emlint.profiles import PROFILES
+
+        if profile not in PROFILES:
+            raise ValueError(
+                f"Unknown profile {profile!r}. Available: {', '.join(PROFILES)}."
+            )
+        profile_obj = PROFILES[profile]
+        if checks is ALL_CHECKS or checks is DEFAULT_CHECKS:
+            checks = {
+                name: ALL_CHECKS[name]
+                for name in profile_obj.enabled_checks
+                if name in ALL_CHECKS
+            }
+        elif not set(checks) <= set(profile_obj.enabled_checks):
+            raise ValueError(
+                f"checks {sorted(set(checks) - set(profile_obj.enabled_checks))} "
+                f"are outside profile {profile!r}; drop the profile or the "
+                "explicit check selection."
+            )
+    return checks, profile_obj
+
+
+def _parse_run_context(
+    context: Mapping[str, object] | ContextSchema | None,
+) -> tuple[ContextSchema, dict[str, object]]:
+    """Validate *context* and return (typed schema, raw run-context dict)."""
+    parsed_context = parse_context(context, strict=True)
+    run_context: dict[str, object] = (
+        dict(context) if isinstance(context, Mapping) else parsed_context.to_dict()
+    )
+    return parsed_context, run_context
 
 
 def check(
     source: stim.DetectorErrorModel | str | Path,
     checks: dict[str, CheckFn] | None = None,
     *,
-    context: dict[str, ContextValue] | None = None,
+    context: Mapping[str, object] | ContextSchema | None = None,
     profile: str | None = None,
     disabled_checks: list[str] | None = None,
     allow_severity_downgrade: bool = False,
@@ -299,31 +331,8 @@ def check(
         report = emlint.check(stim.Circuit.generated(...).detector_error_model())
         print(report.all_passed())
     """
-    if checks is None:
-        checks = DEFAULT_CHECKS
-
-    profile_obj = None
-    if profile is not None:
-        from emlint.profiles import PROFILES
-
-        if profile not in PROFILES:
-            raise ValueError(
-                f"Unknown profile {profile!r}. Available: {', '.join(PROFILES)}."
-            )
-        profile_obj = PROFILES[profile]
-        if checks is ALL_CHECKS or checks is DEFAULT_CHECKS:
-            checks = {
-                name: ALL_CHECKS[name]
-                for name in profile_obj.enabled_checks
-                if name in ALL_CHECKS
-            }
-        elif not set(checks) <= set(profile_obj.enabled_checks):
-            raise ValueError(
-                f"checks {sorted(set(checks) - set(profile_obj.enabled_checks))} "
-                f"are outside profile {profile!r}; drop the profile or the "
-                "explicit check selection."
-            )
-    run_context = dict(context or {})
+    checks, profile_obj = _resolve_profile_checks(checks, profile)
+    parsed_context, run_context = _parse_run_context(context)
 
     if isinstance(source, stim.DetectorErrorModel):
         dem = source
@@ -357,43 +366,37 @@ def check(
             "or a raw DEM string."
         )
 
-    expected_count = _parse_nonnegative_count(
-        run_context.get("expected_observables"), "expected_observables"
-    )
-    expected_detector_ids = _parse_detector_ids(
-        run_context.get("expected_detector_ids")
-    )
-    fault_provenance = run_context.get("fault_provenance")
-    if fault_provenance is not None and not isinstance(fault_provenance, str):
-        fault_provenance = str(fault_provenance)
-    transformation_note = run_context.get("transformation_note")
-    if transformation_note is not None and not isinstance(transformation_note, str):
-        transformation_note = str(transformation_note)
-    circuit_generation_path = run_context.get("circuit_generation_path")
-    if circuit_generation_path is not None and not isinstance(
-        circuit_generation_path, str
-    ):
-        circuit_generation_path = str(circuit_generation_path)
-    circuit_converter = run_context.get("circuit_converter")
-    if circuit_converter is not None and not isinstance(circuit_converter, str):
-        circuit_converter = str(circuit_converter)
-    circuit_converter_version = run_context.get("circuit_converter_version")
-    if circuit_converter_version is not None and not isinstance(
-        circuit_converter_version, str
-    ):
-        circuit_converter_version = str(circuit_converter_version)
-    dem_assembly = run_context.get("dem_assembly")
-    if dem_assembly is not None and not isinstance(dem_assembly, (bool, str)):
-        raise ValueError("dem_assembly must be a string or boolean")
-
     model = frontends.from_stim_dem(dem)
-    model.expected_observables = expected_count
-    model.expected_detector_ids = expected_detector_ids
-    model.fault_provenance = fault_provenance
-    model.transformation_note = transformation_note
-    model.circuit_generation_path = circuit_generation_path
-    model.circuit_converter = circuit_converter
-    model.circuit_converter_version = circuit_converter_version
+    parsed_context.apply_to_model(model)
+    return _check_model(
+        model,
+        checks,
+        profile=profile,
+        profile_obj=profile_obj,
+        parsed_context=parsed_context,
+        run_context=run_context,
+        disabled_checks=disabled_checks,
+        allow_severity_downgrade=allow_severity_downgrade,
+    )
+
+
+def _check_model(
+    model: ErrorModel,
+    checks: dict[str, CheckFn],
+    *,
+    profile: str | None,
+    profile_obj: Profile | None,
+    parsed_context: ContextSchema,
+    run_context: dict[str, object],
+    disabled_checks: list[str] | None,
+    allow_severity_downgrade: bool,
+) -> Report:
+    """Run the dispatcher on an already-built model (shared by check() and
+    ``emlint.testing``, so both paths apply identical gates, cascades, and
+    disclosures)."""
+    dem_assembly = parsed_context.dem_assembly
+    round_axis = parsed_context.round_axis
+
     has_repeats = any(isinstance(item, RepeatBlock) for item in model.error_mechanisms)
     model._validate_tree()
     use_flattened_path = not has_repeats
@@ -440,9 +443,18 @@ def check(
         )
     applied_overrides: dict[str, str] = {}
     profile_overrides = dict(profile_obj.severity_overrides) if profile_obj else {}
-    from emlint.profiles import applicability_skip
+    from emlint.profiles import applicability_skip, validate_severity_override
 
-    for name, fn in checks.items():
+    substrate_providers = frozenset(
+        {
+            "detectability",
+            "observable_coverage",
+            "probability_bounds",
+            "connectivity",
+        }
+    )
+
+    def _run_one(name: str, fn: CheckFn) -> PropertyResult:
         skip = applicability_skip(name, run_context, profile_obj)
         if skip is not None:
             # A declared unsupported circuit role reports a plain exit-neutral
@@ -456,38 +468,33 @@ def check(
             # contract (inconclusive drives exit 2 even under --severity
             # error).
             skip_reason, skip_status = skip
-            results.append(
-                PropertyResult(
-                    name=name,
-                    passed=False,
-                    severity="error" if skip_status == "inconclusive" else "warning",
-                    message=f"{skip_status}: {skip_reason}",
-                    status=skip_status,
-                )
+            return PropertyResult(
+                name=name,
+                passed=False,
+                severity="error" if skip_status == "inconclusive" else "warning",
+                message=f"{skip_status}: {skip_reason}",
+                status=skip_status,
             )
-            continue
         is_exact_builtin = _is_optimized_builtin(name, fn)
         if is_exact_builtin:
-            if use_flattened_path:
-                assert flat_model is not None
-                results.append(fn(flat_model))
+            view = flat_model if use_flattened_path else proxy
+            assert view is not None
+            if round_axis is not None and name in ("hook_errors", "temporal_span"):
+                res = fn(view, round_axis=round_axis)
             else:
-                assert proxy is not None
-                results.append(fn(proxy))
+                res = fn(view)
         elif use_flattened_path:
             assert flat_model is not None
-            results.append(
-                fn(_defensive_model(model, list(flat_model.error_mechanisms)))
-            )
+            res = fn(_defensive_model(model, list(flat_model.error_mechanisms)))
         else:
             assert cache is not None
-            results.append(fn(_defensive_model(model, list(cache.get()))))
+            res = fn(_defensive_model(model, list(cache.get())))
         if name == "duplicates":
             # The dem_assembly context gate selects the duplicates claim that
             # matches what the caller knows about the DEM's origin
             from emlint.checks import apply_duplicates_dem_assembly
 
-            apply_duplicates_dem_assembly(results[-1], dem_assembly)
+            apply_duplicates_dem_assembly(res, dem_assembly)
         # Apply profile-declared severity overrides after the check ran.
         # Downgrades are rejected here unless explicitly opted into via
         # allow_severity_downgrade — the same gate the CLI enforces for config
@@ -495,18 +502,58 @@ def check(
         # callers must pass allow_severity_downgrade=True.
         target = profile_overrides.get(name)
         if target is not None:
-            from emlint.profiles import validate_severity_override
-
             validate_severity_override(
                 name, target, allow_downgrade=allow_severity_downgrade
             )
-            result = results[-1]
-            if result.status == "verdict":
-                applied_overrides[name] = result.severity
+            if res.status == "verdict":
+                applied_overrides[name] = res.severity
                 if target == "error":
-                    result.severity = "error"
+                    res.severity = "error"
+                elif target == "info":
+                    res.severity = "info"
                 else:
-                    result.severity = "warning"
+                    res.severity = "warning"
+        return res
+
+    # Run the four deterministic substrate providers first so any error-severity
+    # substrate failure can cascade `inconclusive` to downstream checks while
+    # preserving the registry ordering in report.results.
+    results_by_name: dict[str, PropertyResult] = {}
+    for name, fn in checks.items():
+        if name in substrate_providers:
+            results_by_name[name] = _run_one(name, fn)
+
+    failed_substrates = [
+        name
+        for name in checks
+        if name in substrate_providers
+        and results_by_name[name].status == "verdict"
+        and not results_by_name[name].passed
+        and results_by_name[name].severity == "error"
+    ]
+
+    for name, fn in checks.items():
+        if name in substrate_providers:
+            continue
+        if failed_substrates:
+            results_by_name[name] = PropertyResult(
+                name=name,
+                passed=False,
+                severity="warning",
+                status="inconclusive",
+                message=(
+                    "inconclusive: substrate check(s) failed at error severity ("
+                    + ", ".join(failed_substrates)
+                    + "); downstream verdict suppressed on known-broken input."
+                ),
+                counter_example="failed substrate check(s): "
+                + ", ".join(failed_substrates),
+                counter_example_data={"failed_substrates": list(failed_substrates)},
+            )
+        else:
+            results_by_name[name] = _run_one(name, fn)
+
+    results.extend(results_by_name[name] for name in checks)
     return Report(
         results=results,
         num_detectors=len(model.detectors),
@@ -516,4 +563,5 @@ def check(
         applied_overrides=applied_overrides,
         unknown_instructions=list(model.unknown_instructions),
         profile=profile,
+        context=dict(run_context),
     )

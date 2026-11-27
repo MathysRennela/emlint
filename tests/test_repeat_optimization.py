@@ -24,7 +24,6 @@ from emlint.checks import (
     _iter_repeat_templates,
     _iter_scope_mechanisms,
     _reduce_cross_scope_mechanisms,
-    _shift_mechanism,
     _symbolic_cross_scope_reduction,
     _template_multiplicity,
 )
@@ -67,16 +66,14 @@ def _assert_same_oracle_result(check, model: ErrorModel) -> None:
     ):
         if check is check_probability_bounds:
             expected = {
-                _format_mech(
-                    _shift_mechanism(template.mechanism, template.absolute_start)
-                )
+                _format_mech(template.mechanism.shifted(template.absolute_start))
                 for template in _iter_repeat_templates(model)
                 if template.mechanism.probability != template.mechanism.probability
                 or not (0.0 < template.mechanism.probability <= 0.5)
             }
         else:
             expected = {
-                _format_mech(_shift_mechanism(scope.mechanism, scope.absolute_start))
+                _format_mech(scope.mechanism.shifted(scope.absolute_start))
                 for scope in _iter_scope_mechanisms(model)
                 if not scope.mechanism.detectors and scope.mechanism.observables
             }
@@ -780,11 +777,9 @@ def test_no_repeat_cross_scope_checks_use_one_unchecked_flatten(monkeypatch) -> 
 
     monkeypatch.setattr(ErrorModel, "flattened", counted)
     emlint.check("error(0.1) D0 L0\ndetector D0\n")
-    # `connectivity`, `linear_independence`, and `gauge_detectors` each call
-    # flattened once; `mechanism_arity` is opt-in and not in the default
-    # battery. The scope-local and cross-scope checks remain flatten-free on a
-    # repeat-free model.
-    assert calls == 3
+    # Every production built-in receives the shared `_ReadOnlyModelView`, so
+    # none of them invoke `ErrorModel.flattened()` on a repeat-free model.
+    assert calls == 0
 
 
 def test_dispatcher_uses_one_flatten_and_isolates_custom_checks() -> None:
@@ -837,11 +832,10 @@ def test_dispatcher_flatten_counts_by_check_subset() -> None:
         ):
             before = calls
             emlint.check(source, checks=checks)
-            # Scope-local and cross-scope checks stay flatten-free; the promoted
-            # global `connectivity`, `mechanism_arity`, `linear_independence`,
-            # and `gauge_detectors` checks each flatten once on the full battery.
-            expected = 4 if checks is emlint.ALL_CHECKS else 0
-            assert calls - before == expected
+            # Every built-in check receives the shared `_ReadOnlyModelView`
+            # backed by one lazy `_FlattenCache`, so none of them call
+            # `ErrorModel.flattened()` directly regardless of subset.
+            assert calls - before == 0
     finally:
         setattr(ErrorModel, "flattened", original)
 
@@ -981,17 +975,17 @@ def test_instance_count_uses_nested_axis_product():
     assert result.counter_example_data["instance_count"] == 6
 
 
-def test_shift_mechanism_zero_offset_returns_same_ids():
+def test_shifted_zero_offset_returns_same_ids():
     """offset == 0 must be a no-op and offset == 1 must shift (kills
     offset == 0 → offset == 1, which makes offset-1 shifts silently unshifted
     while leaving the zero path intact)."""
     mech = _mech(0.1, detectors=frozenset({3}), observables=frozenset({0}))
-    shifted = _shift_mechanism(mech, 0)
+    shifted = mech.shifted(0)
     assert shifted.detectors == frozenset({3})
     assert shifted.observables == frozenset({0})
     # Positive offsets still shift — including exactly offset 1.
-    assert _shift_mechanism(mech, 1).detectors == frozenset({4})
-    assert _shift_mechanism(mech, 5).detectors == frozenset({8})
+    assert mech.shifted(1).detectors == frozenset({4})
+    assert mech.shifted(5).detectors == frozenset({8})
 
 
 def test_symbolic_reduction_rejects_delta_zero_overlap():
@@ -1110,8 +1104,6 @@ def test_repeat_template_offset_validation_bounds_are_exact():
     own tree validation. Kills max-offset mutants ((count−1) → (count−2),
     (count+1)) by checking that the widest legal instance validates.
     """
-    from emlint.checks import _shift_mechanism
-
     # Widest instance of stride −2, count 3 from start 4: offsets 0, −2, −4
     # relative to scope_start 4 → absolute IDs 5, 7, 9.
     body = (_mech(0.1, detectors=frozenset({5}), observables=frozenset()),)
@@ -1132,8 +1124,8 @@ def test_repeat_template_offset_validation_bounds_are_exact():
     max_offset = scope_start + sum(max(0, (c - 1) * s) for c, s in axes)
     assert (min_offset, max_offset) == (0, 4)
     # Both extreme instances shift to non-negative IDs.
-    _shift_mechanism(mech, min_offset)  # D5 → D5: valid
-    _shift_mechanism(mech, max_offset)  # D5 → D9: valid
+    mech.shifted(min_offset)  # D5 → D5: valid
+    mech.shifted(max_offset)  # D5 → D9: valid
     # Ground truth: flattened() covers exactly the three expected instances.
     assert sorted(d for m in model.flattened() for d in m.detectors) == [5, 7, 9]
 
@@ -1285,8 +1277,9 @@ def test_symbolic_reduction_matches_exact_with_negative_stride(count, stride, d0
     _assert_symbolic_matches_exact(model)
 
 
-def test_symbolic_reduction_zero_stride_falls_back():
-    """A zero stride (no shift_detectors) must fall back to the exact path."""
+def test_symbolic_reduction_zero_stride_matches_exact():
+    """A zero-stride repeat (no shift_detectors) with valid probabilities uses
+    the O(|body|) closed-form reduction and must match the exact flattened path."""
     body = (
         ErrorMechanism(0.1, frozenset({0}), frozenset()),
         ErrorMechanism(0.2, frozenset({1}), frozenset()),
@@ -1297,8 +1290,23 @@ def test_symbolic_reduction_zero_stride_falls_back():
     model = ErrorModel(
         detectors=set(range(10)), observables=set(), error_mechanisms=[block]
     )
-    assert _symbolic_cross_scope_reduction(model) is None
+    symbolic = _symbolic_cross_scope_reduction(model)
+    assert symbolic is not None
     _assert_symbolic_matches_exact(model)
+
+
+def test_symbolic_reduction_zero_stride_invalid_prob_falls_back():
+    """Out-of-range or non-finite probabilities inside a zero-stride repeat
+    must fall back rather than apply the closed-form power formula."""
+    for bad_p in (-0.1, 1.5, float("nan"), float("inf")):
+        body = (ErrorMechanism(bad_p, frozenset({0}), frozenset()),)
+        block = RepeatBlock(
+            body, count=3, detector_offset_per_iteration=0, absolute_start_offset=0
+        )
+        model = ErrorModel(
+            detectors=set(range(4)), observables=set(), error_mechanisms=[block]
+        )
+        assert _symbolic_cross_scope_reduction(model) is None
 
 
 def test_symbolic_reduction_matches_exact_on_disjoint_iterations():

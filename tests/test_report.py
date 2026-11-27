@@ -553,3 +553,83 @@ def test_vacuity_disclosure_carries_no_severity_or_exit_code_change():
     assert report.all_passed()
     assert not report.has_errors()
     assert not report.has_warnings()
+
+
+# ---------------------------------------------------------------------------
+# info severity tier, profile/context stamping, cascade inconclusive
+# ---------------------------------------------------------------------------
+
+
+def test_info_severity_is_exit_neutral_and_renders_distinctly():
+    info_res = PropertyResult(
+        name="info_note",
+        passed=False,
+        severity="info",
+        message="informational observation",
+        counter_example="info witness",
+    )
+    report = _report(_passed(), info_res)
+    assert not report.has_errors()
+    assert not report.has_warnings()
+    assert not report.has_warning_verdicts()
+    assert not report.has_inconclusive()
+
+    text = format_text(report)
+    assert "ℹ [info] info_note: informational observation" in text
+
+    data = json.loads(format_json(report))
+    assert data["results"][1]["severity"] == "info"
+    assert data["has_errors"] is False
+    assert data["has_warnings"] is False
+
+    sarif = json.loads(format_sarif(report))
+    assert sarif["runs"][0]["results"][0]["level"] == "note"
+
+
+def test_profile_and_context_stamping_across_all_formats():
+    report = Report(
+        results=[_passed()],
+        num_detectors=1,
+        num_observables=1,
+        num_error_mechanisms=1,
+        profile="graphlike",
+        context={"single_decoding_graph": True, "circuit_role": "memory"},
+    )
+    text = format_text(report)
+    assert "[profile] graphlike" in text
+    assert "[context] circuit_role=memory, single_decoding_graph=True" in text
+
+    data = json.loads(format_json(report))
+    assert data["profile"] == "graphlike"
+    assert data["context"] == {"single_decoding_graph": True, "circuit_role": "memory"}
+
+    sarif = json.loads(format_sarif(report))
+    props = sarif["runs"][0]["properties"]
+    assert props["profile"] == "graphlike"
+    assert props["context"] == {"single_decoding_graph": True, "circuit_role": "memory"}
+
+
+def test_cascade_inconclusive_on_substrate_error():
+    import emlint
+
+    # Logical-without-syndrome fails detectability at error severity.
+    dem = "error(0.01) D0\nerror(0.01) L0\ndetector(0, 0, 0) D0\n"
+    report = emlint.check(
+        dem, context={"single_decoding_graph": True, "complete_syndrome": True}
+    )
+    by_name = {r.name: r for r in report.results}
+
+    # Substrate providers still run and emit verdicts.
+    assert by_name["detectability"].status == "verdict"
+    assert by_name["detectability"].passed is False
+    assert by_name["detectability"].severity == "error"
+    assert by_name["probability_bounds"].status == "verdict"
+    assert by_name["observable_coverage"].status == "verdict"
+
+    # Downstream checks become inconclusive with failed_substrates recorded.
+    assert by_name["duplicates"].status == "inconclusive"
+    assert by_name["duplicates"].counter_example_data["failed_substrates"] == [
+        "detectability"
+    ]
+    assert by_name["correctability"].status == "inconclusive"
+    assert report.context == {"single_decoding_graph": True, "complete_syndrome": True}

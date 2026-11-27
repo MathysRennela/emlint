@@ -102,9 +102,7 @@ def _walk_dem_instructions(
                     decomposition_hints.append(
                         (frozenset(comp_dets), frozenset(comp_obs))
                     )
-                    component_detector_target_counts.append(comp_detector_target_count)
-                else:
-                    component_detector_target_counts.append(comp_detector_target_count)
+                component_detector_target_counts.append(comp_detector_target_count)
                 result.append(
                     ErrorMechanism(
                         probability=prob,

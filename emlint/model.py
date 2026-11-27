@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+import math
+import numbers
 
 
 def _validate_exact_int(value: object, label: str) -> None:
@@ -18,7 +20,7 @@ def _validate_ids(values: Collection[object], label: str) -> None:
             raise ValueError(f"{label} ID must be non-negative")
 
 
-def _validate_shifted_ids(values: Collection[int], offset: int, label: str) -> None:
+def validate_shifted_ids(values: Collection[int], offset: int, label: str) -> None:
     """Reject detector IDs that become negative after one scope offset."""
     for value in values:
         absolute = value + offset
@@ -26,15 +28,54 @@ def _validate_shifted_ids(values: Collection[int], offset: int, label: str) -> N
             raise ValueError(f"{label} ID becomes negative after applying offset")
 
 
-def _validate_progression_ids(
+def validate_progression_ids(
     values: Collection[int], start: int, stride: int, count: int, label: str
 ) -> None:
     """Reject negative IDs at both endpoints of a symbolic progression."""
     if count == 0:
         return
-    _validate_shifted_ids(values, start, label)
+    validate_shifted_ids(values, start, label)
     if count > 1:
-        _validate_shifted_ids(values, start + (count - 1) * stride, label)
+        validate_shifted_ids(values, start + (count - 1) * stride, label)
+
+
+def _coerce_rate(value: object, label: str) -> float:
+    """Return ``value`` as a finite non-negative float, rejecting booleans."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise TypeError(f"{label} must be a real number (got {value!r})")
+    try:
+        rate = float(value)
+    except OverflowError:
+        raise ValueError(f"{label} is too large to be a rate (got {value!r})") from None
+    if not math.isfinite(rate) or rate < 0:
+        raise ValueError(f"{label} must be finite and non-negative (got {value!r})")
+    return rate
+
+
+def normalize_allowed_rates(value: object) -> list[float] | None:
+    """Validate ``allowed_rates`` metadata and return it as a list of floats.
+
+    Accepts ``None`` or any re-iterable, non-string collection of real numbers
+    (lists, tuples, NumPy arrays). Single-pass iterators are rejected because a
+    model's metadata is validated more than once.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes, Mapping, Iterator)) or not isinstance(
+        value, Iterable
+    ):
+        raise TypeError("allowed_rates must be a collection of numbers or None")
+    return [
+        _coerce_rate(rate, f"allowed_rates[{idx}]") for idx, rate in enumerate(value)
+    ]
+
+
+def validate_channel_spec(value: object) -> None:
+    """Require ``channel_spec`` metadata to be a mapping or ``None``."""
+    if value is not None and not isinstance(value, Mapping):
+        raise TypeError(
+            f"channel_spec must be a mapping or None (got {type(value).__name__})"
+        )
 
 
 def _shift_target_label(label: str, offset: int) -> str:
@@ -79,6 +120,28 @@ class ErrorMechanism:
     # and `decomposition_hints`, these counts do not parity-fold repetitions.
     # Empty for hand-built mechanisms that do not carry source target metadata.
     component_detector_target_counts: tuple[int, ...] = ()
+
+    def shifted(self, offset: int) -> ErrorMechanism:
+        """Return a copy with detector IDs translated by ``offset``.
+
+        Decomposition-hint component detector IDs and repeated-target detector
+        labels shift identically so provenance stays consistent with ``detectors``.
+        """
+        if offset == 0:
+            return self
+        return ErrorMechanism(
+            probability=self.probability,
+            detectors=frozenset(d + offset for d in self.detectors),
+            observables=self.observables,
+            decomposition_hints=tuple(
+                (frozenset(d + offset for d in cdets), cobs)
+                for cdets, cobs in self.decomposition_hints
+            ),
+            repeated_targets=tuple(
+                _shift_target_label(label, offset) for label in self.repeated_targets
+            ),
+            component_detector_target_counts=self.component_detector_target_counts,
+        )
 
 
 @dataclass(frozen=True)
@@ -145,6 +208,15 @@ class ErrorModel:
     circuit_generation_path: str | None = None
     circuit_converter: str | None = None
     circuit_converter_version: str | None = None
+    # Declared noise-channel specification for metadata-gated rate checks: the
+    # compiler's channel kind and parameter (e.g. {"kind": "depolarizing1",
+    # "p": 0.001}), from which independent per-mechanism priors are derived.
+    # None when the DEM carries no trusted channel declaration.
+    channel_spec: dict | None = None
+    # Declared allowed mechanism rates for published rule-set noise models
+    # (e.g. SI1000/SD6, where every rate is a fixed multiple of one parameter).
+    # None when no rule-set rate set is declared.
+    allowed_rates: list[float] | None = None
 
     def _validate_tree(self) -> None:
         """Validate the repeat tree before any traversal can silently skip data."""
@@ -190,6 +262,8 @@ class ErrorModel:
                 raise ValueError(f"{_field} must be a non-empty string or None")
         _validate_ids(self.detectors, "model detector")
         _validate_ids(self.observables, "model observable")
+        validate_channel_spec(self.channel_spec)
+        normalize_allowed_rates(self.allowed_rates)
 
         def validate_item(item: ErrorMechanism | RepeatBlock, path: str) -> None:
             if isinstance(item, ErrorMechanism):
@@ -291,33 +365,10 @@ class ErrorModel:
         ) -> Iterator[ErrorMechanism]:
             for item in items:
                 if isinstance(item, ErrorMechanism):
-                    _validate_shifted_ids(
+                    validate_shifted_ids(
                         item.detectors, scope_offset, "absolute detector"
                     )
-                    if scope_offset == 0:
-                        yield item
-                    else:
-                        yield ErrorMechanism(
-                            probability=item.probability,
-                            detectors=frozenset(
-                                d + scope_offset for d in item.detectors
-                            ),
-                            observables=item.observables,
-                            decomposition_hints=tuple(
-                                (
-                                    frozenset(d + scope_offset for d in cdets),
-                                    cobs,
-                                )
-                                for cdets, cobs in item.decomposition_hints
-                            ),
-                            repeated_targets=tuple(
-                                _shift_target_label(label, scope_offset)
-                                for label in item.repeated_targets
-                            ),
-                            component_detector_target_counts=(
-                                item.component_detector_target_counts
-                            ),
-                        )
+                    yield item.shifted(scope_offset)
                 elif isinstance(item, RepeatBlock):
                     for k in range(item.count):
                         yield from walk(
@@ -328,7 +379,3 @@ class ErrorModel:
                         )
 
         yield from walk(self.error_mechanisms, 0)
-
-    def _flatten_unchecked(self) -> list[ErrorMechanism]:
-        """Expand a tree after the caller has completed model validation."""
-        return list(self._iter_flattened_unchecked())

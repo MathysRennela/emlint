@@ -45,7 +45,7 @@ def test_observable_only_mechanism_passes():
 def test_even_detector_weight_passes():
     """A weight-2 detector mechanism is NOT a no-op; it must not be flagged.
 
-    This pins the binding severity boundary from DEFERRED_CHECKS.md: the
+    This pins the binding severity boundary: the
     predicate is empty support on both sides, never even detector weight.
     Generalizing to even-weight mechanisms would false-fail correct DEMs.
     """
@@ -311,6 +311,7 @@ def test_repeated_target_provenance_is_reported():
         )
     )
     result = assert_failed(check_null_mechanism(model))
+    assert "collapsed to empty from repeated target labels" in result.message
     assert "folded from repeated targets" in result.counter_example
     assert "D0" in result.counter_example
     assert result.counter_example_data["repeated_targets"] == [["D0"]]

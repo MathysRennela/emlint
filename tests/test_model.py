@@ -484,9 +484,129 @@ def test_model_rejects_non_mechanism_non_block_item():
 
 
 def test_progression_ids_count_zero_does_not_validate_endpoints():
-    """_validate_progression_ids with count==0 must not validate the end
+    """validate_progression_ids with count==0 must not validate the end
     endpoint (catches the uncovered early-return path)."""
-    from emlint.model import _validate_progression_ids
+    from emlint.model import validate_progression_ids
 
     # start would make the end negative, but count==0 means no end exists.
-    _validate_progression_ids({0}, start=-5, stride=2, count=0, label="x")  # no raise
+    validate_progression_ids({0}, start=-5, stride=2, count=0, label="x")  # no raise
+
+
+def test_error_mechanism_shifted_translates_all_detector_fields():
+    mech = ErrorMechanism(
+        probability=0.01,
+        detectors=frozenset({1, 2}),
+        observables=frozenset({0}),
+        decomposition_hints=(
+            (frozenset({1}), frozenset()),
+            (frozenset({2}), frozenset({0})),
+        ),
+        repeated_targets=("D1", "L0"),
+        component_detector_target_counts=(1, 1),
+    )
+    assert mech.shifted(0) is mech
+    shifted = mech.shifted(10)
+    assert shifted.detectors == frozenset({11, 12})
+    assert shifted.observables == frozenset({0})
+    assert shifted.decomposition_hints == (
+        (frozenset({11}), frozenset()),
+        (frozenset({12}), frozenset({0})),
+    )
+    assert shifted.repeated_targets == ("D11", "L0")
+    assert shifted.component_detector_target_counts == (1, 1)
+
+
+def test_model_rejects_non_mapping_channel_spec():
+    model = ErrorModel(
+        detectors=set(),
+        observables=set(),
+        error_mechanisms=[],
+        channel_spec="not-a-mapping",  # type: ignore[arg-type]
+    )
+    with pytest.raises(TypeError, match="channel_spec must be a mapping"):
+        model._validate_tree()
+
+
+@pytest.mark.parametrize(
+    ("bad_rates", "error", "match"),
+    [
+        ("0.01", TypeError, "allowed_rates must be a collection"),
+        ({"p": 0.01}, TypeError, "allowed_rates must be a collection"),
+        (iter([0.01]), TypeError, "allowed_rates must be a collection"),
+        ([True], TypeError, r"allowed_rates\[0\] must be a real number"),
+        ([0.01, "0.02"], TypeError, r"allowed_rates\[1\] must be a real number"),
+        ([-0.1], ValueError, r"allowed_rates\[0\] must be finite and non-negative"),
+        ([float("nan")], ValueError, "must be finite and non-negative"),
+        ([float("inf")], ValueError, "must be finite and non-negative"),
+        ([10**400], ValueError, "too large to be a rate"),
+    ],
+)
+def test_model_rejects_invalid_allowed_rates(bad_rates, error, match):
+    model = ErrorModel(
+        detectors=set(),
+        observables=set(),
+        error_mechanisms=[],
+        allowed_rates=bad_rates,
+    )
+    with pytest.raises(error, match=match):
+        model._validate_tree()
+
+
+def test_model_accepts_numpy_allowed_rates():
+    import numpy as np
+
+    model = ErrorModel(
+        detectors=set(),
+        observables=set(),
+        error_mechanisms=[],
+        allowed_rates=np.array([1e-3, 2e-3], dtype=np.float32),  # type: ignore[arg-type]
+    )
+    model._validate_tree()  # no raise
+
+
+@pytest.mark.parametrize(
+    ("context", "match"),
+    [
+        ({"channel_spec": "bad"}, r"channel_spec must be a mapping.*tool\.emlint"),
+        ({"allowed_rates": [-0.5]}, "must be finite and non-negative"),
+        ({"allowed_rates": [10**400]}, "too large to be a rate"),
+        ({"allowed_rates": "0.001,abc"}, "comma-separated numbers"),
+        ({"allowed_rates": 0.001}, "allowed_rates must be a collection"),
+    ],
+)
+def test_check_rejects_invalid_rate_context_with_value_error(context, match):
+    import emlint
+
+    with pytest.raises(ValueError, match=match):
+        emlint.check("error(0.01) D0\n", context=context)
+
+
+def _allowed_rates_seen_by_checks(rates: object) -> list[float]:
+    import emlint
+    from emlint.report import PropertyResult
+
+    seen: dict[str, object] = {}
+
+    def probe(model):
+        seen["rates"] = model.allowed_rates
+        return PropertyResult(name="probe", passed=True, severity="warning", message="")
+
+    emlint.check(
+        "error(0.01) D0\n", checks={"probe": probe}, context={"allowed_rates": rates}
+    )
+    return list(seen["rates"])  # type: ignore[call-overload]
+
+
+@pytest.mark.parametrize(
+    "rates",
+    ["0.001,0.002", " 0.001 , 0.002 ", [0.001, 0.002], (0.001, 0.002)],
+)
+def test_check_normalizes_allowed_rates_context(rates):
+    assert _allowed_rates_seen_by_checks(rates) == [0.001, 0.002]
+
+
+def test_check_accepts_numpy_allowed_rates_context():
+    import numpy as np
+
+    rates = np.array([1, 2], dtype=np.int64)
+    assert _allowed_rates_seen_by_checks(rates) == [1.0, 2.0]

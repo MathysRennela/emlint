@@ -9,7 +9,7 @@ import sys
 if sys.version_info >= (3, 11):
     import tomllib
 else:  # pragma: no cover - Python 3.10 compatibility
-    import tomli as tomllib  # ty: ignore[unresolved-import]
+    import tomli as tomllib  # ty: ignore[import-not-found]
 
 from pathlib import Path
 from typing import Any
@@ -35,7 +35,14 @@ def _build_parser() -> argparse.ArgumentParser:
     check_cmd = sub.add_parser("check", help="Run checks against a DEM file or string.")
     check_cmd.add_argument(
         "source",
-        help="Path to a .dem file, or a raw DEM string.",
+        help="Path to a .dem file (or .stim file with --circuit), or raw text.",
+    )
+    check_cmd.add_argument(
+        "--circuit",
+        action="store_true",
+        default=False,
+        help="Treat the input as a Stim circuit (.stim file or raw circuit text), "
+        "run circuit checks, and compose with DEM checks on its derived DEM.",
     )
     check_cmd.add_argument(
         "--format",
@@ -63,10 +70,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     check_cmd.add_argument(
         "--severity",
-        choices=["error", "warning"],
+        choices=["error", "warning", "info"],
         default=None,
         help="Minimum severity to report (default: warning, or project setting). "
-        "Use 'error' to suppress warnings and only surface error-severity findings.",
+        "Use 'error' to suppress warnings/info, or 'info' to include informational findings.",
     )
     check_cmd.add_argument(
         "--allow-severity-downgrade",
@@ -88,13 +95,15 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="KEY=VALUE",
         action="append",
         default=None,
-        help="Applicability metadata, e.g. --context circuit_role=memory or "
-        "--context expected_detector_ids=0,2,5. "
+        help="Applicability metadata, e.g. --context circuit_role=memory, "
+        "--context expected_detector_ids=0,2,5, or --context round_axis=0 "
+        "(for producers that place rounds on axis 0, such as qLDPC). "
         "Fault-location provenance: --context fault_provenance=elementary "
         "(or transformed) and --context transformation_note=... . "
         "Circuit-conversion provenance: --context circuit_generation_path=..., "
         "--context circuit_converter=..., and "
         "--context circuit_converter_version=... . "
+        "Declared rate set: --context allowed_rates=0.001,0.002 . "
         "Repeatable. Checks whose required context is missing are reported "
         "as skipped, never silently omitted.",
     )
@@ -102,9 +111,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _config_path(source: str) -> Path | None:
-    """Find the nearest project pyproject.toml for a CLI source."""
-    candidate = Path(source)
-    start = candidate.parent if candidate.is_file() else Path.cwd()
+    """Find the nearest project pyproject.toml walking upward from cwd.
+
+    Walking from ``Path.cwd()`` rather than ``Path(source).parent`` prevents
+    linting a DEM in a foreign checkout or external directory from silently
+    inheriting that unrelated project's ``[tool.emlint]`` settings.
+    """
+    _ = source
+    start = Path.cwd()
     for directory in (start, *start.parents):
         path = directory / "pyproject.toml"
         if path.is_file():
@@ -155,6 +169,164 @@ def _parse_context_args(pairs: list[str] | None) -> dict[str, ContextValue]:
             raise ValueError(f"invalid --context entry {pair!r}; expected KEY=VALUE")
         context[key] = parse_context_value(raw)
     return context
+
+
+def _report_with_severities(report: "emlint.Report", severities: set[str]):
+    """Rebuild ``report`` showing only verdict findings at ``severities``.
+
+    Non-verdict results (skipped/inconclusive) are always kept: they are
+    exit-neutral disclosures, not severity-filterable findings. Statistics,
+    overrides, profile, and context are carried over unchanged.
+    """
+    from emlint.report import Report
+
+    return Report(
+        results=[
+            r
+            for r in report.results
+            if r.severity in severities or r.status != "verdict"
+        ],
+        num_detectors=report.num_detectors,
+        num_observables=report.num_observables,
+        num_error_mechanisms=report.num_error_mechanisms,
+        disabled_checks=report.disabled_checks,
+        applied_overrides=report.applied_overrides,
+        unknown_instructions=report.unknown_instructions,
+        profile=report.profile,
+        context=report.context,
+    )
+
+
+def _run_circuit_check(
+    source_arg: str,
+    *,
+    selected: list[str] | None,
+    ignored: list[str],
+    profile_obj: Any,
+    profile_name: str | None,
+    run_context: dict[str, ContextValue],
+    allow_severity_downgrade: bool,
+) -> tuple["emlint.Report", dict[str, Any]]:
+    """Run circuit checks and (when lowerable) DEM checks for ``--circuit``."""
+    from emlint.circuits import (
+        CIRCUIT_CHECKS,
+        EXPERIMENTAL_CIRCUIT_CHECKS,
+        from_circuit,
+    )
+    from emlint.report import PropertyResult, Report
+
+    available_checks = {**ALL_CHECKS, **EXPERIMENTAL_CIRCUIT_CHECKS}
+    if selected is not None:
+        names = [name for name in selected if name not in ignored]
+        unknown = [name for name in names + ignored if name not in available_checks]
+        if unknown:
+            _invalid_config(
+                f"Unknown check(s): {', '.join(dict.fromkeys(unknown))}. "
+                f"Available: {', '.join(available_checks)}."
+            )
+        circuit_names = [name for name in names if name in EXPERIMENTAL_CIRCUIT_CHECKS]
+        dem_names = [name for name in names if name in ALL_CHECKS]
+    else:
+        unknown = [name for name in ignored if name not in available_checks]
+        if unknown:
+            _invalid_config(
+                f"Unknown check(s): {', '.join(dict.fromkeys(unknown))}. "
+                f"Available: {', '.join(available_checks)}."
+            )
+        circuit_names = [name for name in CIRCUIT_CHECKS if name not in ignored]
+        if profile_obj is not None:
+            dem_names = [
+                name
+                for name in ALL_CHECKS
+                if name in profile_obj.enabled_checks and name not in ignored
+            ]
+        else:
+            dem_names = [name for name in DEFAULT_CHECKS if name not in ignored]
+
+    dem_checks = {name: ALL_CHECKS[name] for name in dem_names}
+    if profile_obj is not None:
+        outside = sorted(set(dem_checks) - set(profile_obj.enabled_checks))
+        if outside and set(dem_checks) != set(ALL_CHECKS):
+            _invalid_config(
+                f"check(s) {', '.join(outside)} are outside profile "
+                f"{profile_name!r}; drop the profile or the explicit check "
+                "selection."
+            )
+
+    candidate = Path(source_arg)
+    try:
+        raw_circuit = (
+            candidate.read_text(encoding="utf-8") if candidate.is_file() else source_arg
+        )
+        context = from_circuit(raw_circuit)
+    except (OSError, ValueError) as exc:
+        print(f"emlint: unable to lint input: {exc}", file=sys.stderr)
+        print("No static checks were run.", file=sys.stderr)
+        sys.exit(3)
+
+    circuit_results = [
+        EXPERIMENTAL_CIRCUIT_CHECKS[name](context) for name in circuit_names
+    ]
+
+    provenance_context: dict[str, Any] = dict(run_context)
+    provenance_context.setdefault("input_kind", "circuit")
+    provenance_context.setdefault(
+        "circuit_checks", ",".join(circuit_names) if circuit_names else "none"
+    )
+    provenance_context.setdefault("dem_buildable", context.dem is not None)
+
+    if context.dem is None:
+        circuit_results.append(
+            PropertyResult(
+                name="circuit_dem_lowering",
+                passed=False,
+                severity="error",
+                message=f"Circuit cannot be lowered to a DEM: {context.dem_error}",
+                counter_example=context.dem_error,
+                counter_example_data={"dem_error": context.dem_error},
+            )
+        )
+        for name in dem_names:
+            circuit_results.append(
+                PropertyResult(
+                    name=name,
+                    passed=False,
+                    severity="warning",
+                    status="skipped",
+                    message="Skipped: circuit could not be lowered to a DEM.",
+                )
+            )
+        report = Report(
+            results=circuit_results,
+            num_detectors=0,
+            num_observables=0,
+            num_error_mechanisms=0,
+            disabled_checks=ignored,
+            profile=profile_name,
+            context=provenance_context,
+        )
+        return report, available_checks
+
+    dem_report = emlint.check(
+        context.dem,
+        checks=dem_checks,
+        context=provenance_context,
+        profile=profile_name,
+        disabled_checks=ignored,
+        allow_severity_downgrade=allow_severity_downgrade,
+    )
+    report = Report(
+        results=[*circuit_results, *dem_report.results],
+        num_detectors=dem_report.num_detectors,
+        num_observables=dem_report.num_observables,
+        num_error_mechanisms=dem_report.num_error_mechanisms,
+        disabled_checks=dem_report.disabled_checks,
+        applied_overrides=dem_report.applied_overrides,
+        unknown_instructions=dem_report.unknown_instructions,
+        profile=dem_report.profile,
+        context=dem_report.context,
+    )
+    return report, available_checks
 
 
 def main() -> None:
@@ -216,59 +388,72 @@ def main() -> None:
     ignored = (
         _names(args.ignore) if args.ignore is not None else configured_ignore
     ) or []
-    if selected is not None:
-        names = list(selected)
-    elif profile_obj is not None:
-        names = [name for name in ALL_CHECKS if name in profile_obj.enabled_checks]
-    else:
-        names = list(DEFAULT_CHECKS)
-    names = [name for name in names if name not in ignored]
-    unknown = [name for name in names + ignored if name not in ALL_CHECKS]
-    if unknown:
-        _invalid_config(
-            f"Unknown check(s): {', '.join(dict.fromkeys(unknown))}. "
-            f"Available: {', '.join(ALL_CHECKS)}."
-        )
-    checks = {name: ALL_CHECKS[name] for name in names}
-
-    if profile_obj is not None:
-        outside = sorted(set(checks) - set(profile_obj.enabled_checks))
-        if outside and set(checks) != set(ALL_CHECKS):
-            _invalid_config(
-                f"check(s) {', '.join(outside)} are outside profile "
-                f"{profile_name!r}; drop the profile or the explicit check "
-                "selection."
-            )
 
     output_format = args.format or settings.get("format", "text")
     severity = args.severity or settings.get("severity", "warning")
     if not isinstance(output_format, str):
         _invalid_config("format must be one of: text, json, sarif")
     if not isinstance(severity, str):
-        _invalid_config("severity must be one of: error, warning")
+        _invalid_config("severity must be one of: error, warning, info")
     if output_format not in {"text", "json", "sarif"}:
         _invalid_config("format must be one of: text, json, sarif")
-    if severity not in {"error", "warning"}:
-        _invalid_config("severity must be one of: error, warning")
+    if severity not in {"error", "warning", "info"}:
+        _invalid_config("severity must be one of: error, warning, info")
 
-    # Resolve an existing regular file explicitly. Non-files are passed through
-    # so emlint.check() can parse raw DEM text and report input failures.
-    candidate = Path(args.source)
-    source = candidate if candidate.is_file() else args.source
-
-    try:
-        report = emlint.check(
-            source,
-            checks=checks,
-            context=run_context,
-            profile=profile_name,
-            disabled_checks=ignored,
+    if args.circuit:
+        report, valid_override_checks = _run_circuit_check(
+            args.source,
+            selected=selected,
+            ignored=ignored,
+            profile_obj=profile_obj,
+            profile_name=profile_name,
+            run_context=run_context,
             allow_severity_downgrade=args.allow_severity_downgrade,
         )
-    except (OSError, ValueError) as exc:
-        print(f"emlint: unable to lint input: {exc}", file=sys.stderr)
-        print("No static checks were run.", file=sys.stderr)
-        sys.exit(3)
+    else:
+        if selected is not None:
+            names = list(selected)
+        elif profile_obj is not None:
+            names = [name for name in ALL_CHECKS if name in profile_obj.enabled_checks]
+        else:
+            names = list(DEFAULT_CHECKS)
+        names = [name for name in names if name not in ignored]
+        unknown = [name for name in names + ignored if name not in ALL_CHECKS]
+        if unknown:
+            _invalid_config(
+                f"Unknown check(s): {', '.join(dict.fromkeys(unknown))}. "
+                f"Available: {', '.join(ALL_CHECKS)}."
+            )
+        checks = {name: ALL_CHECKS[name] for name in names}
+        valid_override_checks = ALL_CHECKS
+
+        if profile_obj is not None:
+            outside = sorted(set(checks) - set(profile_obj.enabled_checks))
+            if outside and set(checks) != set(ALL_CHECKS):
+                _invalid_config(
+                    f"check(s) {', '.join(outside)} are outside profile "
+                    f"{profile_name!r}; drop the profile or the explicit check "
+                    "selection."
+                )
+
+        # Resolve an existing regular file explicitly. Non-files are passed through
+        # so emlint.check() can parse raw DEM text and report input failures.
+        candidate = Path(args.source)
+        source = candidate if candidate.is_file() else args.source
+
+        try:
+            report = emlint.check(
+                source,
+                checks=checks,
+                context=run_context,
+                profile=profile_name,
+                disabled_checks=ignored,
+                allow_severity_downgrade=args.allow_severity_downgrade,
+            )
+        except (OSError, ValueError) as exc:
+            print(f"emlint: unable to lint input: {exc}", file=sys.stderr)
+            print("No static checks were run.", file=sys.stderr)
+            sys.exit(3)
 
     # Apply per-check severity overrides after the checks ran.
     applied_overrides: dict[str, str] = {}
@@ -282,17 +467,17 @@ def main() -> None:
             if not isinstance(target, str):
                 _invalid_config(
                     f"Invalid override severity {target!r} for {name}; "
-                    "expected 'error' or 'warning'."
+                    "expected 'error', 'warning', or 'info'."
                 )
-            if name not in ALL_CHECKS:
+            if name not in valid_override_checks:
                 _invalid_config(
                     f"Unknown check {name!r} in severity_overrides. "
-                    f"Available: {', '.join(ALL_CHECKS)}."
+                    f"Available: {', '.join(valid_override_checks)}."
                 )
-            if target not in {"error", "warning"}:
+            if target not in {"error", "warning", "info"}:
                 _invalid_config(
                     f"Invalid override severity {target!r} for {name}; "
-                    "expected 'error' or 'warning'."
+                    "expected 'error', 'warning', or 'info'."
                 )
             try:
                 validate_severity_override(
@@ -324,24 +509,12 @@ def main() -> None:
     # Apply severity filter to the displayed output only. With --severity error,
     # warning-severity findings are hidden from output and do not contribute to
     # the exit code (exit 2 is reserved for runs that actually report warnings);
-    # error-severity failures are never silently dropped.
+    # error-severity failures are never silently dropped. The exit code is
+    # computed from the unfiltered report below.
     if severity == "error":
-        from emlint.report import Report as _Report
-
-        display_report = _Report(
-            results=[
-                r
-                for r in report.results
-                if r.severity == "error" or r.status != "verdict"
-            ],
-            num_detectors=report.num_detectors,
-            num_observables=report.num_observables,
-            num_error_mechanisms=report.num_error_mechanisms,
-            disabled_checks=report.disabled_checks,
-            applied_overrides=report.applied_overrides,
-            unknown_instructions=report.unknown_instructions,
-            profile=report.profile,
-        )
+        display_report = _report_with_severities(report, {"error"})
+    elif severity == "warning":
+        display_report = _report_with_severities(report, {"error", "warning"})
     else:
         display_report = report
 

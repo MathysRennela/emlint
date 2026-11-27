@@ -24,9 +24,9 @@
 emlint is a static linter for [Stim](https://github.com/quantumlib/Stim)
 Detector Error Models (DEMs). It finds structural problems before simulation.
 
-> Note: emlint's check battery is currently in an experimental phase. 
-> Checks are only promoted from the experimental check battery after thorough benchmarking.
-> Please reach out if you want to have access to the dev-only version.
+The DEM checks ship with emlint. Circuit input is an opt-in prototype mode;
+circuit findings are separate from the default DEM battery and do not certify
+circuit correctness.
 
 ## Why emlint?
 
@@ -52,7 +52,7 @@ $ emlint check examples/buggy.dem
 Detectors: 24  Observables: 1  Error mechanisms: 31
 DEM-only analysis: findings do not establish circuit semantic correctness.
 
-  [partial] checks without a verdict (skipped/inconclusive): linear_independence, hook_errors, temporal_span
+  [partial] checks without a verdict (skipped/inconclusive): linear_independence, hook_errors, temporal_span, boundary_symmetry
 
   ✓ detectability: All error mechanisms that flip observables also trigger detectors.
   ✗ [warning] sensitivity: 1 detector(s) are never triggered by any error mechanism.
@@ -72,18 +72,22 @@ DEM-only analysis: findings do not establish circuit semantic correctness.
   ✓ high_probability_mechanisms: All mechanism probabilities are ≤ 0.3.
   - [skipped] linear_independence: skipped: the detector-redundancy sub-check needs a declared family expectation (expected_redundancy, e.g. k/2 for bivariate bicycle codes); a bare intolerance of detector dependence is a family assumption, not a check. Observable independence verified: rank 1 of 1.
   ? [inconclusive] hook_errors: inconclusive: coordinate coverage too partial to audit.
-  - [skipped] temporal_span: skipped: fewer than three coordinate rounds are declared; boundary rounds cannot be separated from bulk rounds.
+  ? [inconclusive] temporal_span: inconclusive: boundary rounds cannot be established reliably because declared detector(s) lack coordinates: D0, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D14, D15, D16, D18, D19, D20, D21, D22, D23.
+  ✓ gauge_detectors: No gauge detector events detected (no mechanisms with probability ≈ 0.5 and no observable flip).
+  ✓ aggregate_noise_load: No detector exceeds an aggregate noise load of 0.5 (23 detector(s) checked).
   ✗ [warning] connectivity: Decoding graph has 2 connected components.
         Counter-example: Component 1: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
         15, 16, 18, 19, 20, 21, 22, 23]; Component 2: [17]
-  ✓ boundary_symmetry: Skipped: fewer than 2 logical observables (boundary symmetry requires ≥ 2).
+  - [skipped] boundary_symmetry: skipped: fewer than 2 logical observables (boundary symmetry requires ≥ 2).
 ```
 
 After reconnecting `D17` to its neighbours
-([`examples/fixed.dem`](examples/fixed.dem)), every check passes. The
-counter-examples name the exact detector (`D17@(1,0,2)`) and the isolated
-decoding-graph component (`[17]`), so the fix is localized. More generated
-examples live in [`examples/`](examples/README.md).
+([`examples/fixed.dem`](examples/fixed.dem)), every check that can produce a
+verdict passes. Checks requiring coordinate coverage or multiple observables
+remain explicitly skipped or inconclusive for this input. The counter-examples
+name the exact detector (`D17@(1,0,2)`) and isolated decoding-graph component
+(`[17]`), so the fix is localized. More generated examples live in
+[`examples/`](examples/README.md).
 
 > **v0.2 is preliminary.** The user-facing behavior is usable, but internal APIs
 > and implementation details may change before v1.0.
@@ -111,7 +115,13 @@ code-scanning tools:
 ```bash
 emlint check circuit.dem --only detectability,sensitivity
 emlint check circuit.dem --format sarif > emlint.sarif
+emlint check circuit.stim --circuit
 ```
+
+Use `--severity info` to include informational findings. The `--circuit` mode
+accepts a Stim circuit and runs prototype circuit checks, plus DEM checks when
+the circuit can be lowered. See the [CLI reference](docs/cli.md) for its scope
+and the other available options.
 
 emlint accepts several input forms:
 
@@ -148,8 +158,9 @@ print(emlint.format_text(report))
 | Guide | Use it for |
 |---|---|
 | [CLI reference](docs/cli.md) | Commands, options, output, and exit codes |
+| [Context schema](docs/context-schema.md) | Typed applicability, provenance, and calibration metadata |
 | [Agent integration guide](docs/agent-integration.md) | Running emlint in a coding-agent fix-loop: exit-code handling, JSON contract, context declaration |
-| [Check catalog](docs/checks.md) | What the fifteen production checks detect and how to interpret findings, plus the machine-readable output contract |
+| [Check catalog](docs/checks.md) | What the sixteen production checks detect and how to interpret findings, plus the machine-readable output contract |
 | [Debugging guide](docs/debugging.md) | Check-specific causes and investigation steps |
 | [Formal grounding](docs/formal-grounding.md) | DEM vocabulary and formal properties |
 | [v0.2 limitations](docs/limitations.md) | Scope, warnings, repeat blocks, and provisional behavior |
@@ -232,7 +243,7 @@ If you use emlint in your work, please cite the repository:
   title        = {emlint: a static linter for Stim Detector Error Models},
   author       = {Mathys Rennela},
   year         = {2026},
-  version      = {0.2.5},
+  version      = {0.2.6},
   publisher    = {Mathys Rennela},
   url          = {https://github.com/MathysRennela/emlint},
   license      = {Apache-2.0}

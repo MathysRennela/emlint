@@ -2,13 +2,81 @@
 
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [0.2.6] — 2026-11-26
+
+Soundness expansion and reporting discipline: promotion of
+`aggregate_noise_load` to production (`warning`), exit-neutral `info` severity
+tier, profile and context stamping across all output formats, substrate cascade
+`inconclusive`, cheap metrics-impact disclosure, plus opt-in circuit and
+validation helpers from current `main`.
+
+### Added
+
+- Opt-in prototype circuit input via `emlint check --circuit SOURCE`, with
+  `CircuitContext`, explicit DEM-conversion options, circuit checks, and DEM
+  checks when lowering succeeds. Circuit checks remain separate from the
+  default DEM battery and are not a stable supported API.
+- `emlint.testing` assertion and fixture helpers for DEMs and generated
+  circuits, plus optional duck-typed `emlint.sinter` task pre-flight helpers.
+  Neither helper requires `pytest` or `sinter` at runtime.
+- Versioned `ContextSchema` for typed applicability, provenance, calibration,
+  rate-snapshot, and circuit-input metadata; unknown keys and invalid values
+  fail explicitly.
+- `aggregate_noise_load` promoted to production (warning): flags detectors whose
+  XOR-folded incident mechanism probability exceeds `max_load` (default `0.5`)
+  under the independent-event model, returning `inconclusive` on non-finite
+  mechanism probabilities.
+- Exit-neutral `info` severity tier on `PropertyResult.severity`
+  (`Literal["error", "warning", "info"]`), rendered across `text`, `json`, and
+  `sarif` outputs and selectable via `--severity info` (excluded from
+  `has_errors()`, `has_warnings()`, and `has_inconclusive()`, so `info`-only
+  reports exit `0`).
+- Profile and context stamping on `Report` (`Report.profile` and additive
+  `Report.context`), surfaced across `text` (`[profile]`, `[context]`), `json`,
+  and `sarif` (`runs[].properties`) so every passing certificate records its
+  declared assumptions.
+- Cheap metrics-impact disclosure in production check docstrings and
+  `docs/checks.md` (citing the metric each finding moves and recording
+  `null_mechanism` as a check that moves no metric).
+
+### Changed
+
+- Substrate cascade `inconclusive`: when any of the four deterministic
+  substrate providers (`detectability`, `observable_coverage`,
+  `probability_bounds`, `connectivity`) fails at `error` severity, downstream
+  checks in the battery report `status="inconclusive"` instead of noisy
+  secondary verdicts. Exit code `1` is unchanged when a substrate error fires.
+- Every DEM check now raises `ValueError` when `max_shown` is not a positive
+  integer. This prevents an invalid counter-example limit from turning an
+  `error` verdict into an exit-neutral skip.
+- `emlint.check` validates `channel_spec` and `allowed_rates`. Invalid context
+  raises `ValueError` (CLI exit code 3); `allowed_rates` accepts finite,
+  non-negative numeric collections or comma-separated strings, and
+  `channel_spec` must be a table in `[tool.emlint.context]`.
+- Pre-1.0.0 versioning follows plain Semantic Versioning §4: breaking changes
+  to declared-stable surfaces use a minor bump and are called out in release
+  notes; `1.0.0` is a deliberate stabilization decision, and post-1.0.0
+  breaking changes use a major bump.
+- `irreducible_hook_excess` documentation and messages now describe repeated
+  ancilla/data interactions and clarify that CNOT ordering is not assessed;
+  verdicts are unchanged.
+
+### Fixed
+
+- `boundary_symmetry` now compares exact graphlike distances, finds logicals
+  that do not touch a boundary, returns `inconclusive` when a higher-weight
+  mechanism lacks a graphlike decomposition, and returns `skipped` with fewer
+  than two observables. This fixes wrong distance-balance verdicts on decomposed
+  and bulk-logical DEMs.
+
 ## [0.2.5] — 2026-11-18
 
 Semantic repair wave: decomposition-aware `correctability` and separator-preserving
 `duplicates`, protocol-scoped `detectability`, expected detector/observable count
 provenance (including the single-observable blind spot), sparse detector-ID
-handling, and frontend silent-drop hardening. Promotion decisions for the
-experimental registry recorded. Degree-threshold absolute arm made opt-in
+handling, and frontend silent-drop hardening. Degree-threshold absolute arm made opt-in
 (`None` by default) to remove an uncalibrated family-dependent constant.
 
 ### Added
@@ -19,12 +87,6 @@ experimental registry recorded. Degree-threshold absolute arm made opt-in
   where a DEM's source circuit came from and which tool converted it to a DEM,
   so a faulty upstream conversion (e.g. stimcirq) cannot be mistaken for a DEM
   defect.
-- Experimental `circuit_conversion_provenance`, `inferred_mechanism_provenance`,
-  and `inferred_mechanism_detector_support` (all warning): circuit-conversion
-  and data-driven augmented-DEM provenance and detector/observable-support gates
-  (arXiv:2611.06605). Registered in `EXPERIMENTAL_LOCAL_CHECKS`, documented in
-  `docs/checks.md`, and unit-tested in `tests/experimental/`. Not part of the
-  default battery.
 
 ### Changed
 
@@ -33,10 +95,6 @@ experimental registry recorded. Degree-threshold absolute arm made opt-in
 - `check_hook_errors` promoted to production (warning): flags local mechanisms spanning too many measurement rounds.
 - `check_temporal_span` promoted to production (warning): flags bulk mechanisms with excessive temporal span.
 - `check_gauge_detectors` promoted to production (warning): flags mechanisms with probability ≈ 0.5 and no logical observable flip (gauge detector events).
-- Experimental `check_detector_degree`: `degree_threshold` now defaults to
-  `None`, disabling the absolute parity-saturation arm unless a
-  decoder-specific limit is supplied; the relative median-ratio arm remains
-  active by default. (Experimental only; not a production check.)
 - `observable_coverage` accepts a declared expected observable count
   (`--context expected_observables=N`) and catches the single-observable blind
   spot even when Stim reports zero observables.
@@ -51,8 +109,7 @@ experimental registry recorded. Degree-threshold absolute arm made opt-in
   1 error), 85 EXPECTED, 3 GENUINE, 0 UNADJUDICATED, 1 error-severity
   (`detectability` on `loom_shor9_mem_r3.dem`, F-001 GENUINE). The two
   `linear_independence` findings on `circls_bv5_d3.dem` /
-  `circls_ghz4_d3.dem` (E-010) are now `warning` severity. Recorded in
-  `notes/audits/FINDINGS_LEDGER.md`.
+  `circls_ghz4_d3.dem` (E-010) are now `warning` severity.
 
 ### Known limitations
 
@@ -60,9 +117,6 @@ experimental registry recorded. Degree-threshold absolute arm made opt-in
   correctability) were adjudicated in v0.2.4/v0.2.5; 0 remain
   unadjudicated on the 53-DEM battery.
 - Bounded checks are O(n^k) on large DEMs.
-
-- `docs/checks.md`: added `decomposed_hyperedge_consistency` to the
-  experimental checks table.
 
 ### Breaking changes
 
@@ -81,17 +135,15 @@ experimental registry recorded. Degree-threshold absolute arm made opt-in
   for `graphlike`.
 - JSON `has_warnings` keeps its v0.2.4 meaning (warning-verdict failures only);
   the new `has_inconclusive` field is additive.
-- Versioning: 0.2.5 remains a minor release under the recorded exception in
-  `notes/VERSIONING_POLICY.md` § "Recorded exceptions"; the CLI anti-masking
-  correction and the exit-neutral skipped-branch severity change are the
-  accepted exceptions.
+- Versioning: 0.2.5 remains a minor release under a recorded exception; the
+  CLI anti-masking correction and the exit-neutral skipped-branch severity
+  change are the accepted exceptions.
 
 ### Decisions
 
 - F-001 (Loom Shor undetectable logical error) kept as a genuine positive;
   upstream filing held pending Loom reproduction.
-- Promotion verdicts recorded in `notes/releases/PROMOTION_DECISIONS_V0.2.5.md`;
-  the five checks above are registered in production as of this release.
+- Promotion verdicts for the five checks above are recorded as of this release.
 - `linear_independence` sub-check 1 demoted from `error` to `warning` (dependent
   observables are legitimate in degenerate codes); the check is no longer in
   `_DETERMINISTIC_CHECKS`.
@@ -138,7 +190,7 @@ remain unchanged.
 
 ### Added
 
-- Production check `null_mechanism` (warning): flags error mechanisms whose detector and observable support are both empty. Promoted from `experimental/` and enabled in the `strict-dem` profile.
+- Production check `null_mechanism` (warning): flags error mechanisms whose detector and observable support are both empty. Enabled in the `strict-dem` profile.
 - Repeat-aware contract table for all production checks (`docs/checks.md`).
 - Vacuity disclosure in the report layer: a DEM with no error mechanisms now reports `[vacuous]` (and `is_vacuous` in the JSON and SARIF outputs) instead of reading as a clean audit. Report-layer only — no new check, no severity change, and no exit-code change.
 
@@ -150,7 +202,6 @@ remain unchanged.
 - Reports retain the selected profile in text, JSON, and SARIF output.
 - CLI input errors state that no static checks ran; string/path disambiguation
   now handles filesystem errors from path probing.
-- Coordinate-coverage disclosure verified for experimental coordinate-consuming checks.
 - `null_mechanism` evaluates repeat templates rather than expanding the repeat body, and reports `instance_count` alongside `mechanisms` in `counter_example_data`.
 
 ### Known limitations
@@ -190,8 +241,7 @@ Incremental feature and hardening release: CLI/output-format features, project-l
 - `PropertyResult.status` reports disabled, skipped, and inconclusive checks explicitly. Skipped/inconclusive results are visible in text and JSON, excluded from SARIF, and exit-code neutral (the 0/1/2 contract is preserved).
 - Repeat-aware diagnostics: `detectability`, `probability_bounds`, `duplicates`, and `correctability` report expanded instance counts (with `instance_count` / `signature_count` in `counter_example_data`). Verdicts are unchanged.
 - Frontend: `ErrorMechanism.decomposition_hints` preserves `^`-separated decomposition components from Stim DEMs.
-- Experimental: `hook_errors` and `bulk_temporal_span` warning heuristics; stdlib-only graph helpers replacing the undeclared `networkx` dependency in `experimental/checks.py`. Distance-certificate prototypes (`experimental/boundary_signatures.py`, `experimental/css_boundary_signatures.py`) are research artifacts, not shipped checks.
-- Validation corpus: stim-generated DEMs pinned by manifest hashes with a byte-reproducibility guard test (`tests/test_corpus_regenerable.py`); external-library DEMs and manifests tracked under `notes/audits/validation/raw/dems/`.
+- Validation corpus: stim-generated DEMs pinned by manifest hashes with a byte-reproducibility guard test (`tests/test_corpus_regenerable.py`).
 
 ### Changed
 
@@ -276,6 +326,7 @@ Initial release with six production checks:
 The CLI supports text/JSON output, check selection, severity filtering, and
 exit codes `0` (pass), `1` (error), and `2` (warnings only).
 
+[0.2.6]: https://github.com/MathysRennela/emlint/releases/tag/v0.2.6
 [0.2.5]: https://github.com/MathysRennela/emlint/releases/tag/v0.2.5
 [0.2.4]: https://github.com/MathysRennela/emlint/releases/tag/v0.2.4
 [0.2.3]: https://github.com/MathysRennela/emlint/releases/tag/v0.2.3

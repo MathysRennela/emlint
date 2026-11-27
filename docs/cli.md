@@ -1,6 +1,7 @@
 # CLI reference
 
-This page describes the stable command-line behavior of emlint v0.2.
+This page describes the stable DEM command-line behavior of emlint v0.2 and its
+opt-in prototype circuit mode.
 
 ## Command
 
@@ -9,10 +10,11 @@ emlint check SOURCE [OPTIONS]
 ```
 
 `SOURCE` is either a raw Detector Error Model (DEM) string or a path to a DEM
-file. In shell usage, quote raw DEM strings. Existing file paths are accepted
-both by the CLI and Python API; use an explicit `pathlib.Path` in Python when
-an input could be ambiguous. A source that cannot be parsed or read is an input
-failure, not a lint finding.
+file. With `--circuit`, it is instead a Stim circuit string or `.stim` file. In
+shell usage, quote raw input strings. Existing file paths are accepted both by
+the CLI and Python API; use an explicit `pathlib.Path` in Python when an input
+could be ambiguous. A source that cannot be parsed or read is an input failure,
+not a lint finding.
 
 ## Options
 
@@ -21,10 +23,11 @@ failure, not a lint finding.
 --check NAME[,NAME...]
 --only NAME[,NAME...]
 --ignore NAME[,NAME...]
---severity error|warning
+--severity error|warning|info
 --allow-severity-downgrade
 --profile NAME
 --context KEY=VALUE
+--circuit
 --version
 --help
 ```
@@ -32,7 +35,9 @@ failure, not a lint finding.
 - `--format text` is the default human-readable output.
 - `--format json` emits a JSON report suitable for scripts. Results include the
   check name, pass/fail status, severity, message, and optional counter-example
-  fields.
+  fields. The report also stamps `profile` and `context` in `text`, `json`, and
+  `sarif` outputs so every passing certificate records the declared assumptions
+  that produced it.
 - `--format sarif` emits a SARIF 2.1.0 report for code-scanning tools. Failed
   checks become SARIF results; passing checks remain in the rule catalog.
 - `--check` runs only the named checks. It is retained as a backward-compatible
@@ -41,12 +46,21 @@ failure, not a lint finding.
 - `--only` runs only the named checks, and `--ignore` removes named checks from
   the selected set. Both accept comma-separated names. Passing `--ignore ""`
   explicitly clears any `ignore` list configured in `pyproject.toml`.
-- `--severity error` hides warning verdicts from output. It does not change the
-  underlying checks or suppress error-severity failures. If the selected report
-  contains only warning verdicts and no errors or inconclusive checks, the CLI
-  exits `0`; any `inconclusive` result still surfaces and drives exit code `2`
-  so incompleteness is never masked.
-- `--severity warning` includes both warning and error findings.
+- `--severity error` hides warning and informational verdicts from output. It
+  does not change the underlying checks or suppress error-severity failures. If
+  the selected report contains only warning or `info` verdicts and no errors or
+  inconclusive checks, the CLI exits `0`; any `inconclusive` result still
+  surfaces and drives exit code `2` so incompleteness is never masked.
+- `--severity warning` includes both warning and error findings (the default;
+  hides `info` findings).
+- `--severity info` includes informational findings alongside warnings and
+  errors. `info`-severity results are strictly exit-neutral (an `info`-only
+  report exits `0`).
+- **Substrate cascade `inconclusive`:** when any of the four deterministic
+  substrate checks (`detectability`, `observable_coverage`,
+  `probability_bounds`, `connectivity`) fails at `error` severity, downstream
+  checks return `inconclusive` rather than noisy secondary verdicts on a
+  known-broken DEM (the CLI still exits `1` because an `error` occurred).
 - `--allow-severity-downgrade` permits `severity_overrides` in `pyproject.toml`
   to downgrade deterministic (`error`) checks to `warning`. Off by default.
 - `--profile NAME` selects a named profile from the registry
@@ -57,8 +71,10 @@ failure, not a lint finding.
   or `[skipped]` (for warning checks, exit-neutral) results, never silently
   omitted.
 - `--context KEY=VALUE` supplies applicability metadata (repeatable), e.g.
-  `--context circuit_role=memory --context complete_syndrome=true`. Values
-  `true`/`false` are parsed as booleans; everything else stays a string.
+  `--context circuit_role=memory --context complete_syndrome=true`. CLI values
+  `true`/`false` are parsed as booleans; other values are validated and parsed
+  by the typed context schema for their key. See the
+  [context schema](context-schema.md) for supported keys and forms.
   Declaring any context opts the run into applicability enforcement: checks
   whose required context is absent or whose declared circuit role is outside
   their domain (e.g. `detectability` on a post-selected verification) produce
@@ -77,6 +93,15 @@ failure, not a lint finding.
   - `circuit_generation_path=...`, `circuit_converter=...`, and
     `circuit_converter_version=...` — upstream circuit-to-DEM conversion
     provenance metadata.
+
+### Prototype circuit mode
+
+`emlint check --circuit SOURCE` treats `SOURCE` as a Stim circuit, runs the
+prototype circuit checks, and runs the DEM checks when the circuit can be
+lowered. `CircuitContext` records the source circuit, derived DEM, and explicit
+DEM-conversion options. Circuit checks remain separate from the default DEM
+battery and are not a stable supported API. For Python callers, use
+`emlint.circuits.from_circuit` to create a `CircuitContext`.
 
 ### Project-level settings
 
@@ -187,3 +212,46 @@ emlint check circuit.dem --severity error
 The Python API accepts raw DEM strings, `pathlib.Path` objects, and existing
 string paths for backward compatibility. Use `Path("circuit.dem")` when you
 want file input to be unambiguous.
+
+## CI, pre-commit, pytest, and sinter integration
+
+### Reusable GitHub Action (`action.yml`)
+
+```yaml
+- uses: MathysRennela/emlint@v0.2.6
+  with:
+    source: path/to/model.dem
+    severity: error
+    upload-sarif: "true"
+```
+
+### Remote pre-commit hook (`.pre-commit-hooks.yaml`)
+
+```yaml
+repos:
+  - repo: https://github.com/MathysRennela/emlint
+    rev: v0.2.6
+    hooks:
+      - id: emlint-errors-only
+```
+
+Each hook runs `emlint check` once per staged `.dem` file and fails the commit
+if any file fails (exit code `1`, `2`, or `3`; `emlint-errors-only` passes
+`--severity error`).
+
+### Pytest helper (`emlint.testing`)
+
+```python
+from emlint.testing import assert_valid
+
+def test_generated_surface_code_dem():
+    assert_valid(circuit, dem_options={"decompose_errors": True})
+```
+
+### Optional `sinter` pre-flight (`emlint.sinter`)
+
+```python
+from emlint.sinter import assert_tasks_valid
+
+assert_tasks_valid(tasks, allow_warnings=True)
+```

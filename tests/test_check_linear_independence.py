@@ -74,7 +74,7 @@ def test_incomplete_expected_detector_ids_cannot_hide_redundancy_mismatch():
 
 
 # ---------------------------------------------------------------------------
-# Hypothesis
+# Hypothesis: property-based tests
 # ---------------------------------------------------------------------------
 
 

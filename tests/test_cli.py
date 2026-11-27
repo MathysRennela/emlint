@@ -493,12 +493,16 @@ def test_profile_severity_overrides_applied_via_cli(tmp_path):
     # No decoder context is demanded; detectability still needs its own
     # complete_syndrome context, so it surfaces as inconclusive.
     # linear_independence is allow-listed but has no declared family
-    # expectation on this DEM, so it reports skipped (not a context skip).
+    # expectation on this DEM, so it reports skipped (not a context skip);
+    # boundary_symmetry needs two observables and this DEM has one.
     assert data["results"]
     assert all(
-        r["status"] != "skipped" or r["name"] == "linear_independence"
+        r["status"] != "skipped"
+        or r["name"] in {"linear_independence", "boundary_symmetry"}
         for r in data["results"]
     )
+    boundary = [r for r in data["results"] if r["name"] == "boundary_symmetry"]
+    assert all(r["counter_example_data"] == {"num_observables": 1} for r in boundary)
     assert (
         next(r for r in data["results"] if r["name"] == "detectability")["status"]
         == "inconclusive"
@@ -729,13 +733,64 @@ def test_cli_rejects_invalid_override_severity(tmp_path):
     (tmp_path / "pyproject.toml").write_text(
         "[tool.emlint]\n"
         "[tool.emlint.severity_overrides]\n"
-        "observable_coverage = 'info'\n"
+        "observable_coverage = 'fatal'\n"
     )
     dem_file = tmp_path / "ok.dem"
     dem_file.write_text(PASSING_DEM)
     result = _run_with_cwd(tmp_path, ["check", str(dem_file)])
     assert result.returncode != 0
     assert "Invalid override severity" in result.stderr
+
+
+def test_cli_info_override_is_exit_neutral_when_downgrade_allowed(tmp_path):
+    """Downgrading a failing check to info via config stays exit-code 0 neutral."""
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.emlint]\n"
+        "only = ['duplicates']\n"
+        "[tool.emlint.severity_overrides]\n"
+        "duplicates = 'info'\n"
+    )
+    dem_file = tmp_path / "warn.dem"
+    dem_file.write_text(WARNING_DEM)
+    # Without --allow-severity-downgrade, exit 3.
+    denied = _run_with_cwd(tmp_path, ["check", str(dem_file)])
+    assert denied.returncode == 3
+    # With --allow-severity-downgrade, exit 0 and surfaced in applied_overrides.
+    allowed = _run_with_cwd(
+        tmp_path,
+        [
+            "check",
+            str(dem_file),
+            "--format",
+            "json",
+            "--severity",
+            "info",
+            "--allow-severity-downgrade",
+        ],
+    )
+    assert allowed.returncode == 0
+    data = json.loads(allowed.stdout)
+    dup = next(r for r in data["results"] if r["name"] == "duplicates")
+    assert not dup["passed"]
+    assert dup["severity"] == "info"
+    assert data["applied_overrides"] == {"duplicates": "warning"}
+
+
+def test_cli_config_discovery_ignores_foreign_file_directory(tmp_path):
+    """Linting a DEM in another directory must not silently adopt its pyproject.toml."""
+    work_dir = tmp_path / "work"
+    foreign_dir = tmp_path / "foreign"
+    work_dir.mkdir()
+    foreign_dir.mkdir()
+    (foreign_dir / "pyproject.toml").write_text(
+        "[tool.emlint]\nonly = ['detectability']\nformat = 'json'\n"
+    )
+    dem_file = foreign_dir / "ok.dem"
+    dem_file.write_text(PASSING_DEM)
+    result = _run_with_cwd(work_dir, ["check", str(dem_file)])
+    assert result.returncode == 0
+    # Default output format is text, not the foreign directory's json setting.
+    assert not result.stdout.lstrip().startswith("{")
 
 
 def test_cli_warns_when_override_has_no_effect(tmp_path):
@@ -831,3 +886,163 @@ def test_cli_rejects_non_string_ignore_list(tmp_path):
     result = _run_with_cwd(tmp_path, ["check", str(dem_file)])
     assert result.returncode != 0
     assert "Invalid project configuration" in result.stderr
+
+
+def test_cli_context_round_axis_passes_and_rejects_invalid(tmp_path):
+    """--context round_axis=0 supports (round, basis, check_idx) coordinates and rejects bad values."""
+    dem_file = tmp_path / "qldpc_coords.dem"
+    dem_file.write_text(
+        "\n".join(
+            [
+                "detector(0, 0, 0) D0",
+                "detector(1, 0, 1) D1",
+                "detector(1, 0, 3) D2",
+                "detector(2, 0, 1) D3",
+                "detector(3, 0, 4) D4",
+                "error(0.01) D1 D2 L0",
+                "error(0.01) D1 D3",
+                "error(0.01) D0 D1",
+                "error(0.01) D3 D4",
+            ]
+        )
+        + "\n"
+    )
+    res_def = _run(["check", str(dem_file), "--only", "hook_errors,temporal_span"])
+    assert res_def.returncode == 2
+    res_ax0 = _run(
+        [
+            "check",
+            str(dem_file),
+            "--only",
+            "hook_errors,temporal_span",
+            "--context",
+            "round_axis=0",
+        ]
+    )
+    assert res_ax0.returncode == 0
+    res_bad = _run(
+        [
+            "check",
+            str(dem_file),
+            "--only",
+            "temporal_span",
+            "--context",
+            "round_axis=abc",
+        ]
+    )
+    assert res_bad.returncode == 3
+    assert "round_axis must be an integer" in res_bad.stderr
+
+
+# ---------------------------------------------------------------------------
+# --circuit mode (#127)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_circuit_passing_stim_file_composes_circuit_and_dem_checks(tmp_path):
+    import stim
+
+    stim_file = tmp_path / "clean.stim"
+    circuit = stim.Circuit.generated(
+        "surface_code:rotated_memory_z",
+        distance=3,
+        rounds=2,
+        after_clifford_depolarization=0.01,
+    )
+    stim_file.write_text(str(circuit), encoding="utf-8")
+    res = _run(
+        [
+            "check",
+            "--circuit",
+            str(stim_file),
+            "--context",
+            "complete_syndrome=true",
+            "--format",
+            "json",
+        ]
+    )
+    assert res.returncode == 0
+    data = json.loads(res.stdout)
+    assert data["context"]["input_kind"] == "circuit"
+    assert data["context"]["dem_buildable"] is True
+    names = {r["name"] for r in data["results"]}
+    assert "noiseless_detector_determinism" in names
+    assert "detectability" in names
+
+
+def test_cli_circuit_inconclusive_no_noise_returns_exit_2(tmp_path):
+    stim_file = tmp_path / "noiseless.stim"
+    stim_file.write_text(
+        "M 0\nDETECTOR rec[-1]\nOBSERVABLE_INCLUDE(0) rec[-1]\n",
+        encoding="utf-8",
+    )
+    res = _run(
+        [
+            "check",
+            "--circuit",
+            str(stim_file),
+            "--context",
+            "complete_syndrome=true",
+            "--format",
+            "json",
+        ]
+    )
+    assert res.returncode == 2
+    data = json.loads(res.stdout)
+    assert data["has_inconclusive"] is True
+
+
+def test_cli_circuit_unbuildable_dem_surfaces_error_and_skips_dem_checks(tmp_path):
+    stim_file = tmp_path / "nondet.stim"
+    stim_file.write_text("H 0\nM 0\nDETECTOR rec[-1]\n", encoding="utf-8")
+    res = _run(
+        [
+            "check",
+            "--circuit",
+            str(stim_file),
+            "--context",
+            "complete_syndrome=true",
+            "--format",
+            "json",
+        ]
+    )
+    assert res.returncode == 1
+    data = json.loads(res.stdout)
+    assert data["context"]["dem_buildable"] is False
+    by_name = {r["name"]: r for r in data["results"]}
+    assert by_name["circuit_dem_lowering"]["passed"] is False
+    assert by_name["circuit_dem_lowering"]["severity"] == "error"
+    assert by_name["noiseless_detector_determinism"]["passed"] is False
+    assert by_name["detectability"]["status"] == "skipped"
+
+
+def test_cli_circuit_only_and_invalid_input(tmp_path):
+    import stim
+
+    stim_file = tmp_path / "clean.stim"
+    circuit = stim.Circuit.generated(
+        "surface_code:rotated_memory_z",
+        distance=3,
+        rounds=2,
+        after_clifford_depolarization=0.01,
+    )
+    stim_file.write_text(str(circuit), encoding="utf-8")
+    res_only = _run(
+        [
+            "check",
+            "--circuit",
+            str(stim_file),
+            "--only",
+            "noiseless_detector_determinism,detectability",
+            "--context",
+            "complete_syndrome=true",
+            "--format",
+            "json",
+        ]
+    )
+    assert res_only.returncode == 0
+    names = [r["name"] for r in json.loads(res_only.stdout)["results"]]
+    assert names == ["noiseless_detector_determinism", "detectability"]
+
+    res_bad = _run(["check", "--circuit", "NOT_A_VALID_STIM_GATE 0"])
+    assert res_bad.returncode == 3

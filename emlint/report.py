@@ -11,7 +11,7 @@ from typing import Callable, Literal
 class PropertyResult:
     name: str
     passed: bool
-    severity: Literal["error", "warning"]
+    severity: Literal["error", "warning", "info"]
     message: str
     counter_example: str | None = None
     counter_example_data: dict | None = None
@@ -34,6 +34,7 @@ class Report:
     applied_overrides: dict[str, str] = dataclasses.field(default_factory=dict)
     unknown_instructions: list[str] = dataclasses.field(default_factory=list)
     profile: str | None = None
+    context: dict[str, object] = dataclasses.field(default_factory=dict)
 
     def all_passed(self) -> bool:
         # Non-verdict results (skipped/inconclusive) are exit-code neutral:
@@ -53,9 +54,7 @@ class Report:
         This is a report-layer disclosure only: it carries no severity, adds no
         check, and changes no exit code. The full form — comparing the counts
         against *expected* detector/observable counts — is deferred until
-        corpus metadata supplies the expectation
-        (`notes/design/CHECK_PRIORITY_RECOMMENDATION.md`, "Vacuity /
-        degenerate-DEM guard").
+        corpus metadata supplies the expectation.
         """
         return self.num_error_mechanisms == 0
 
@@ -135,6 +134,10 @@ def format_text(report: Report) -> str:
     if report.profile:
         lines.append(f"  [profile] {report.profile}")
         lines.append("")
+    if report.context:
+        ctx_str = ", ".join(f"{k}={v}" for k, v in sorted(report.context.items()))
+        lines.append(f"  [context] {ctx_str}")
+        lines.append("")
     if report.disabled_checks:
         lines.append(
             "  [disabled] checks not run by configuration: "
@@ -174,7 +177,7 @@ def format_text(report: Report) -> str:
         if r.status == "inconclusive":
             lines.append(f"  ? [inconclusive] {r.name}: {r.message}")
             continue
-        icon = "✓" if r.passed else "✗"
+        icon = "✓" if r.passed else ("ℹ" if r.severity == "info" else "✗")
         severity_tag = f" [{r.severity}]" if not r.passed else ""
         lines.append(f"  {icon}{severity_tag} {r.name}: {r.message}")
         if r.counter_example:
@@ -190,6 +193,7 @@ def format_json(report: Report) -> str:
         "num_observables": report.num_observables,
         "num_error_mechanisms": report.num_error_mechanisms,
         "profile": report.profile,
+        "context": report.context,
         "disabled_checks": report.disabled_checks,
         "applied_overrides": report.applied_overrides,
         "unknown_instructions": report.unknown_instructions,
@@ -221,7 +225,11 @@ def format_sarif(report: Report) -> str:
             "level": (
                 "error"
                 if result.status == "verdict" and result.severity == "error"
-                else "warning" if result.status == "verdict" else "note"
+                else (
+                    "warning"
+                    if result.status == "verdict" and result.severity == "warning"
+                    else "note"
+                )
             ),
             "message": {"text": result.message},
             "properties": {
@@ -250,6 +258,7 @@ def format_sarif(report: Report) -> str:
                     "num_observables": report.num_observables,
                     "num_error_mechanisms": report.num_error_mechanisms,
                     "profile": report.profile,
+                    "context": report.context,
                     "disabled_checks": report.disabled_checks,
                     "applied_overrides": report.applied_overrides,
                     "unknown_instructions": report.unknown_instructions,

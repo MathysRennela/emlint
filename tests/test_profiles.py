@@ -60,8 +60,16 @@ def test_profile_restricts_battery_to_enabled_checks():
     detectability = next(r for r in report.results if r.name == "detectability")
     assert detectability.status == "inconclusive"
     assert not detectability.passed
+    # boundary_symmetry is an input skip (one observable), not a profile skip.
     assert all(
-        r.status == "verdict" for r in report.results if r.name != "detectability"
+        r.status == "verdict"
+        for r in report.results
+        if r.name not in {"detectability", "boundary_symmetry"}
+    )
+    boundary = [r for r in report.results if r.name == "boundary_symmetry"]
+    assert all(
+        r.status == "skipped" and r.counter_example_data == {"num_observables": 1}
+        for r in boundary
     )
 
 
@@ -191,7 +199,33 @@ def test_deterministic_check_can_be_upgraded_to_error():
 
 def test_invalid_override_severity_rejected():
     with pytest.raises(ValueError, match="invalid override severity"):
+        validate_severity_override("duplicates", "fatal")
+
+
+def test_info_override_requires_allow_downgrade_and_applies(monkeypatch):
+    with pytest.raises(ValueError, match="downgrad"):
         validate_severity_override("duplicates", "info")
+    validate_severity_override("duplicates", "info", allow_downgrade=True)
+
+    prof = Profile(
+        name="audit-info",
+        description="test profile downgrading a check to info",
+        enabled_checks=("duplicates",),
+        severity_overrides=(("duplicates", "info"),),
+    )
+    monkeypatch.setitem(PROFILES, "audit-info", prof)
+    report = emlint.check(
+        "detector D0\nerror(0.1) D0\nerror(0.2) D0\n",
+        profile="audit-info",
+        allow_severity_downgrade=True,
+    )
+    dup = next(r for r in report.results if r.name == "duplicates")
+    assert not dup.passed
+    assert dup.severity == "info"
+    assert report.applied_overrides == {"duplicates": "warning"}
+    assert not report.has_errors()
+    assert not report.has_warnings()
+    assert not report.has_warning_verdicts()
 
 
 def test_applicability_skip_reason_direct():

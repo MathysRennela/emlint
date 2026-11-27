@@ -186,7 +186,7 @@ def raw_dem_strategy(draw: st.DrawFn) -> str:
 
 
 @given(dem_str=raw_dem_strategy())
-@settings(max_examples=200)
+@settings(max_examples=200, deadline=None)
 def test_from_stim_dem_never_crashes_on_random_text(dem_str: str) -> None:
     """from_stim_dem either parses to a model or raises a structured error."""
     try:

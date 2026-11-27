@@ -17,7 +17,16 @@ import stim
 
 import emlint
 from emlint.report import Report
-from emlint.checks import check_gauge_detectors, check_mechanism_arity
+from emlint.checks import (
+    check_aggregate_noise_load,
+    check_connectivity,
+    check_gauge_detectors,
+    check_high_probability_mechanisms,
+    check_hook_errors,
+    check_linear_independence,
+    check_mechanism_arity,
+    check_temporal_span,
+)
 
 try:
     from experimental.checks import check_decomposed_hyperedge_consistency
@@ -392,30 +401,47 @@ def test_false_positive_audit(task, distance, rounds, decompose):
 def test_multiple_checks_fail_simultaneously():
     """A model with several independent bugs causes multiple checks to fail at once.
 
-    error(0.1) L0  — flips L0 with no detectors  → detectability violation
-    error(0.1) L1  — flips L1 with no detectors  → detectability violation
-                     both share the empty syndrome but map to different observable
-                     sets ({L0} vs {L1})          → correctability violation
-    detector D0    — declared but never triggered → sensitivity violation
+    error(0.1) D0 L0 — flips L0 on D0
+    error(0.1) D0 L1 — flips L1 on D0 (same syndrome as D0 L0 -> correctability)
+    error(0.01)      — empty syndrome and empty observable   -> null_mechanism
+    detector D1      — declared but never triggered          -> sensitivity
 
-    Expected failures: detectability, sensitivity, correctability.
-    Expected passes:   duplicates, probability_bounds, observable_coverage
-                       (L0 and L1 are each flipped by one mechanism, so coverage holds).
+    All four substrate providers pass, so every check emits a verdict.
     """
+    dem = stim.DetectorErrorModel(textwrap.dedent("""\
+        error(0.1) D0 L0
+        error(0.1) D0 L1
+        error(0.01)
+        detector D0
+        detector D1
+    """))
+    report = emlint.check(dem)
+    failed = {r.name for r in report.results if not r.passed and r.status == "verdict"}
+
+    assert "sensitivity" in failed
+    assert "correctability" in failed
+    assert "null_mechanism" in failed
+    assert "duplicates" not in failed
+    assert "probability_bounds" not in failed
+    assert "observable_coverage" not in failed
+
+
+def test_substrate_error_cascades_inconclusive_in_stim_integration():
+    """Substrate error (detectability) cascades inconclusive to downstream checks."""
     dem = stim.DetectorErrorModel(textwrap.dedent("""\
         error(0.1) L0
         error(0.1) L1
         detector D0
     """))
     report = emlint.check(dem)
-    failed = {r.name for r in report.results if not r.passed}
-
-    assert "detectability" in failed
-    assert "sensitivity" in failed
-    assert "correctability" in failed
-    assert "duplicates" not in failed
-    assert "probability_bounds" not in failed
-    assert "observable_coverage" not in failed
+    by_name = {r.name: r for r in report.results}
+    assert by_name["detectability"].status == "verdict"
+    assert by_name["detectability"].passed is False
+    assert by_name["probability_bounds"].passed is True
+    assert by_name["observable_coverage"].passed is True
+    assert by_name["correctability"].status == "inconclusive"
+    assert by_name["duplicates"].status == "inconclusive"
+    assert by_name["sensitivity"].status == "inconclusive"
 
 
 # ---------------------------------------------------------------------------
@@ -478,3 +504,113 @@ def test_mechanism_arity_on_stim_surface_code(distance: int):
     result = check_mechanism_arity(model)
     assert result.passed
     assert result.severity == "warning"
+
+
+@pytest.mark.parametrize("distance", [3, 5])
+def test_aggregate_noise_load_on_stim_surface_code(distance: int):
+    """A real Stim-generated surface-code DEM (d=3/5) must pass aggregate_noise_load
+    at the default threshold: no detector has XOR-folded noise load > 0.5."""
+    dem = _make_dem(
+        "surface_code:rotated_memory_z", distance=distance, rounds=3, decompose=True
+    )
+    model = from_stim_dem(dem)
+    result = check_aggregate_noise_load(model)
+    assert result.passed
+    assert result.severity == "warning"
+    assert result.name == "aggregate_noise_load"
+
+
+# ---------------------------------------------------------------------------
+# Failing cases on real Stim DEMs (d=3/d=5): one injected defect per check
+# ---------------------------------------------------------------------------
+
+
+def _flat_surface_dem(distance: int, rounds: int = 3) -> stim.DetectorErrorModel:
+    # Flattened so appended instructions use absolute detector IDs.
+    return _make_dem(
+        "surface_code:rotated_memory_z",
+        distance=distance,
+        rounds=rounds,
+        decompose=True,
+    ).flattened()
+
+
+def _same_site_pair(dem: stim.DetectorErrorModel, t0: float, t1: float) -> tuple:
+    """Two detectors at the same (x, y) site in rounds t0 and t1."""
+    by_site: dict[tuple[float, float], dict[float, int]] = {}
+    for det, coords in dem.get_detector_coordinates().items():
+        by_site.setdefault((coords[0], coords[1]), {})[coords[2]] = det
+    return next(
+        (rounds[t0], rounds[t1])
+        for rounds in by_site.values()
+        if t0 in rounds and t1 in rounds
+    )
+
+
+@pytest.mark.parametrize("distance", [3, 5])
+def test_high_probability_mechanism_flagged_on_stim_surface_code(distance: int):
+    dem = _flat_surface_dem(distance) + stim.DetectorErrorModel("error(0.4) D0")
+    result = check_high_probability_mechanisms(from_stim_dem(dem))
+    assert not result.passed
+    assert result.severity == "warning"
+    assert result.counter_example is not None
+    assert "error(0.4) D0" in result.counter_example
+
+
+@pytest.mark.parametrize("distance", [3, 5])
+def test_isolated_detector_flagged_by_connectivity_on_stim_surface_code(
+    distance: int,
+):
+    clean = _flat_surface_dem(distance)
+    isolated = clean.num_detectors
+    dem = clean + stim.DetectorErrorModel(f"detector(100, 100, 0) D{isolated}")
+    result = check_connectivity(from_stim_dem(dem))
+    assert not result.passed
+    assert result.severity == "warning"
+    assert result.counter_example_data is not None
+    assert [isolated] in result.counter_example_data["components"]
+
+
+@pytest.mark.parametrize("distance", [3, 5])
+def test_round_skipping_pair_flagged_by_hook_errors_on_stim_surface_code(
+    distance: int,
+):
+    clean = _flat_surface_dem(distance)
+    a, b = _same_site_pair(clean, 0, 2)
+    dem = clean + stim.DetectorErrorModel(f"error(0.001) D{a} D{b}")
+    result = check_hook_errors(from_stim_dem(dem))
+    assert not result.passed
+    assert result.severity == "warning"
+    assert result.counter_example is not None
+    assert f"D{a} D{b}" in result.counter_example
+
+
+@pytest.mark.parametrize("distance", [3, 5])
+def test_bulk_round_skipping_pair_flagged_by_temporal_span_on_stim_surface_code(
+    distance: int,
+):
+    # Six rounds so rounds 1 and 3 are both in the bulk.
+    clean = _flat_surface_dem(distance, rounds=6)
+    assert check_temporal_span(from_stim_dem(clean)).passed
+    a, b = _same_site_pair(clean, 1, 3)
+    dem = clean + stim.DetectorErrorModel(f"error(0.001) D{a} D{b}")
+    result = check_temporal_span(from_stim_dem(dem))
+    assert not result.passed
+    assert result.status == "verdict"
+    assert result.severity == "warning"
+    assert result.counter_example is not None
+    assert f"D{a} D{b}" in result.counter_example
+
+
+@pytest.mark.parametrize("distance", [3, 5])
+def test_duplicated_observable_flagged_by_linear_independence_on_stim_surface_code(
+    distance: int,
+):
+    # Every mechanism that flips L0 also flips L1, so L1 = L0 over GF(2).
+    text = str(_flat_surface_dem(distance)).replace(" L0", " L0 L1")
+    result = check_linear_independence(from_stim_dem(stim.DetectorErrorModel(text)))
+    assert not result.passed
+    assert result.status == "verdict"
+    assert result.severity == "warning"
+    assert result.counter_example is not None
+    assert "L1 = L0" in result.counter_example

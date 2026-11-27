@@ -7,6 +7,7 @@ passes. Profiles never alter the 0/1/2 exit-code contract.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Literal, TypeAlias
 
@@ -171,14 +172,15 @@ def validate_severity_override(
 ) -> None:
     """Reject overrides outside the allowed directions of the severity contract.
 
-    Heuristic checks may not be upgraded to ``error``. Deterministic checks may
-    only be *downgraded* with an explicit opt-in (``allow_downgrade=True``,
-    wired to the CLI's ``--allow-severity-downgrade``), because a downgrade
-    changes exit codes 1 -> 2 and weakens the error-severity soundness contract.
-    The opt-in lives here so every caller — CLI, library API, and profile
-    declarations — goes through the same gate.
+    Heuristic checks may not be upgraded to ``error``. Downgrading to
+    ``warning`` or ``info`` requires an explicit opt-in
+    (``allow_downgrade=True``, wired to the CLI's
+    ``--allow-severity-downgrade``), because a downgrade weakens exit-code
+    blocking (``1 -> 2`` or ``1/2 -> 0``). The opt-in lives here so every
+    caller — CLI, library API, and profile declarations — goes through the
+    same gate.
     """
-    if severity not in {"error", "warning"}:
+    if severity not in {"error", "warning", "info"}:
         raise ValueError(f"invalid override severity {severity!r} for {check_name}")
     if severity == "error":
         if check_name not in _DETERMINISTIC_CHECKS:
@@ -188,7 +190,7 @@ def validate_severity_override(
             )
     elif not allow_downgrade:
         raise ValueError(
-            f"downgrading {check_name} to warning weakens the error-severity "
+            f"downgrading {check_name} to {severity} weakens the severity "
             "contract; pass --allow-severity-downgrade (CLI) or "
             "allow_downgrade=True (library) to permit it"
         )
@@ -206,7 +208,7 @@ def parse_context_value(raw: str) -> bool | str:
 
 def _skip_reason(
     check_name: str,
-    context: dict[str, ContextValue],
+    context: Mapping[str, object],
     profile: Profile | None,
 ) -> tuple[str, bool] | None:
     """Return (reason, declared_unsupported_role) or None if the check may run."""
@@ -239,7 +241,7 @@ def _skip_reason(
 
 def applicability_skip_reason(
     check_name: str,
-    context: dict[str, ContextValue],
+    context: Mapping[str, object],
     profile: Profile | None,
 ) -> str | None:
     """Return why *check_name* must be skipped, or None if it may run.
@@ -259,7 +261,7 @@ def applicability_skip_reason(
 
 def applicability_skip(
     check_name: str,
-    context: dict[str, ContextValue],
+    context: Mapping[str, object],
     profile: Profile | None,
 ) -> tuple[str, Literal["skipped", "inconclusive"]] | None:
     """Return (reason, status) why *check_name* must not emit a verdict, or None.

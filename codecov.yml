@@ -13,7 +13,12 @@ coverage:
         target: auto
         threshold: 1%
 
-# Ignore dev-only and generated paths that are not part of the shipped package.
+# Scope the Codecov status to the shipped package. The public release copies
+# only `emlint/`, `tests/`, and `docs/`, so `experimental/**` must not move
+# the project/patch coverage status — but it *is* measured by pytest-cov in
+# the dev repo (see `[tool.coverage.run]` in pyproject.toml, which no longer
+# omits it). Dev-only and generated paths that are not measured at all stay
+# listed here as well.
 ignore:
   - "experimental/**"
   - "tests/**"
