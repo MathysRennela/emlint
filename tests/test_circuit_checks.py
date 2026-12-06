@@ -8,13 +8,10 @@ import hypothesis.strategies as st
 
 from helpers import assert_failed
 from emlint.circuits import (
-    EXPERIMENTAL_CIRCUIT_CHECKS,
-    check_detector_record_validity,
+    CIRCUIT_CHECKS,
+    check_record_lookback,
     check_irreducible_hook_excess,
     check_noiseless_detector_determinism,
-    check_nondeterministic_detector,
-    check_observable_record_validity,
-    check_rec_target_validity,
 )
 
 _DETERMINISTIC = "M 0\nM 0\nDETECTOR rec[-1] rec[-2]"
@@ -27,29 +24,28 @@ def test_check_fns_accept_a_circuit_context() -> None:
     from emlint.circuits import from_circuit
 
     context = from_circuit(stim.Circuit(_DETERMINISTIC))
-    assert check_detector_record_validity(context).passed
-    assert check_observable_record_validity(context).passed
+    assert check_record_lookback(context).passed
 
 
 def test_detector_record_validity_flags_unresolvable_rec_target() -> None:
-    result = check_detector_record_validity(stim.Circuit(_REC_TOO_DEEP))
+    result = check_record_lookback(stim.Circuit(_REC_TOO_DEEP))
 
     assert not result.passed
-    assert result.name == "detector_record_validity"
+    assert result.name == "record_lookback"
     assert result.counter_example is not None
     assert result.counter_example_data["violation_count"] == 1
 
 
 def test_observable_record_validity_flags_unresolvable_rec_target() -> None:
-    result = check_observable_record_validity(stim.Circuit(_OBS_TOO_DEEP))
+    result = check_record_lookback(stim.Circuit(_OBS_TOO_DEEP))
 
     assert not result.passed
-    assert result.name == "observable_record_validity"
+    assert result.name == "record_lookback"
     assert result.counter_example is not None
 
 
 def test_detector_record_validity_skips_on_non_circuit() -> None:
-    result = check_detector_record_validity(123)
+    result = check_record_lookback(123)
 
     assert not result.passed
     assert result.status == "skipped"
@@ -60,7 +56,7 @@ def test_skip_paths_carry_the_declared_severity() -> None:
     # max_shown) must label the check's declared severity, matching the
     # severity of its verdict-family results.
     circuit = stim.Circuit("M 0\nDETECTOR rec[-1]")
-    for name, fn in EXPERIMENTAL_CIRCUIT_CHECKS.items():
+    for name, fn in CIRCUIT_CHECKS.items():
         declared = fn(circuit).severity
 
         non_circuit = fn("error(0.01) D0")
@@ -159,27 +155,14 @@ def test_max_shown_validation() -> None:
     assert "max_shown" in result.message
 
 
-def test_legacy_names_are_still_available() -> None:
-    circuit = stim.Circuit(_DETERMINISTIC)
-
-    legacy_rec = check_rec_target_validity(circuit)
-    legacy_nondet = check_nondeterministic_detector(circuit)
-
-    assert legacy_rec.name == "rec_target_validity"
-    assert legacy_rec.passed
-    assert legacy_nondet.name == "nondeterministic_detector"
-    # Both legacy aliases report the same underlying analysis.
-    assert legacy_nondet.status == check_noiseless_detector_determinism(circuit).status
-
-
 # ---------------------------------------------------------------------------
-# REPEAT-block and adversarial coverage for rec-target validity (#116)
+# REPEAT-block and adversarial coverage for rec-target validity
 # ---------------------------------------------------------------------------
 
 
 def test_detector_record_validity_passes_inside_repeat_block() -> None:
     circuit = stim.Circuit("M 0\nREPEAT 4 {\n    M 0\n    DETECTOR rec[-2] rec[-1]\n}")
-    result = check_detector_record_validity(circuit)
+    result = check_record_lookback(circuit)
     assert result.passed
     assert result.status == "verdict"
 
@@ -187,7 +170,7 @@ def test_detector_record_validity_passes_inside_repeat_block() -> None:
 def test_detector_record_validity_flags_first_iteration_underflow_in_repeat() -> None:
     """Later iterations would have enough measurements, but iteration 1 fails."""
     circuit = stim.Circuit("REPEAT 4 {\n    M 0\n    DETECTOR rec[-2] rec[-1]\n}")
-    result = check_detector_record_validity(circuit)
+    result = check_record_lookback(circuit)
     assert not result.passed
     assert result.status == "verdict"
     assert result.severity == "error"
@@ -199,10 +182,10 @@ def test_detector_record_validity_accounts_for_accumulated_repeat_measurements()
     None
 ):
     valid = stim.Circuit("REPEAT 3 {\n    M 0\n}\nDETECTOR rec[-3] rec[-1]")
-    assert check_detector_record_validity(valid).passed
+    assert check_record_lookback(valid).passed
 
     invalid = stim.Circuit("REPEAT 3 {\n    M 0\n}\nDETECTOR rec[-4] rec[-1]")
-    result = check_detector_record_validity(invalid)
+    result = check_record_lookback(invalid)
     assert not result.passed
     assert result.status == "verdict"
     assert "rec[-4]" in result.counter_example
@@ -217,12 +200,12 @@ def test_observable_record_validity_repeat_and_nested_repeat() -> None:
         "}\n"
         "OBSERVABLE_INCLUDE(0) rec[-4] rec[-1]"
     )
-    assert check_observable_record_validity(valid).passed
+    assert check_record_lookback(valid).passed
 
     invalid = stim.Circuit(
         "REPEAT 2 {\n" "    M 0\n" "    OBSERVABLE_INCLUDE(0) rec[-2]\n" "}"
     )
-    result = check_observable_record_validity(invalid)
+    result = check_record_lookback(invalid)
     assert not result.passed
     assert result.status == "verdict"
     assert result.severity == "error"
@@ -233,7 +216,7 @@ def test_observable_record_validity_repeat_and_nested_repeat() -> None:
 def test_rec_target_validity_passes_for_n_measurements(n: int) -> None:
     # A detector referencing the last n measurements resolves.
     body = "M 0\n" * n + f"DETECTOR rec[-{n}] rec[-1]"
-    result = check_detector_record_validity(stim.Circuit(body))
+    result = check_record_lookback(stim.Circuit(body))
     assert result.passed is True
     assert result.status == "verdict"
 
@@ -241,7 +224,7 @@ def test_rec_target_validity_passes_for_n_measurements(n: int) -> None:
 @given(k=st.integers(min_value=2, max_value=5))
 def test_rec_target_validity_flags_first_iteration_underflow(k: int) -> None:
     circuit = stim.Circuit(f"REPEAT 2 {{\n    M 0\n    DETECTOR rec[-{k}] rec[-1]\n}}")
-    result = check_detector_record_validity(circuit)
+    result = check_record_lookback(circuit)
     assert not result.passed
     assert result.status == "verdict"
     assert result.severity == "error"
@@ -327,11 +310,7 @@ def test_rec_target_validity_passes_on_generated_circuits(
     task: str, distance: int
 ) -> None:
     circuit = stim.Circuit.generated(task, distance=distance, rounds=3)
-    for fn in (
-        check_rec_target_validity,
-        check_detector_record_validity,
-        check_observable_record_validity,
-    ):
+    for fn in (check_record_lookback,):
         result = fn(circuit)
         assert result.passed is True, (
             task,
@@ -367,16 +346,14 @@ def test_irreducible_hook_excess_verdict_on_generated_circuits(
 
 
 def test_rec_target_validity_passes_on_empty_circuit() -> None:
-    result = check_rec_target_validity(stim.Circuit(""))
+    result = check_record_lookback(stim.Circuit(""))
     assert result.passed is True
     assert result.status == "verdict"
 
 
 def test_rec_target_validity_skips_on_non_circuit() -> None:
     for fn in (
-        check_rec_target_validity,
-        check_detector_record_validity,
-        check_observable_record_validity,
+        check_record_lookback,
         check_noiseless_detector_determinism,
         check_irreducible_hook_excess,
     ):
@@ -398,7 +375,7 @@ def test_irreducible_hook_excess_skips_on_non_circuit() -> None:
 
 
 def test_record_validity_adversarial_inputs_skip_cleanly() -> None:
-    for fn in (check_detector_record_validity, check_observable_record_validity):
+    for fn in (check_record_lookback,):
         bad_input = fn("not a circuit")
         assert not bad_input.passed
         assert bad_input.status == "skipped"
@@ -425,7 +402,7 @@ def test_rec_drift_catastrophic_form_flags_unresolvable_rec_target() -> None:
     measurement, making the DEM unbuildable — the catastrophic form."""
     circuit = stim.Circuit("M 0\nDETECTOR rec[-2] rec[-1]")
 
-    rec = check_rec_target_validity(circuit)
+    rec = check_record_lookback(circuit)
     assert not rec.passed
 
     det = check_noiseless_detector_determinism(circuit)
@@ -438,7 +415,7 @@ def test_rec_drift_wrong_pairing_form_flags_nondeterministic_detector() -> None:
     so the noiseless detector parity is random."""
     circuit = stim.Circuit("H 0\nM 0\nDETECTOR rec[-1]\nM 0\nDETECTOR rec[-2] rec[-1]")
 
-    rec = check_rec_target_validity(circuit)
+    rec = check_record_lookback(circuit)
     assert rec.passed  # every target resolves
 
     det = check_noiseless_detector_determinism(circuit)

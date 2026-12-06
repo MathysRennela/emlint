@@ -10,7 +10,7 @@ import hypothesis.strategies as st
 import pytest
 
 from emlint.checks import check_temporal_span
-from emlint.model import ErrorModel, ErrorMechanism
+from emlint.model import ErrorModel
 from helpers import _mech, _model, assert_failed
 
 # ---------------------------------------------------------------------------
@@ -110,7 +110,7 @@ def test_mixed_coordinate_dimensions_inconclusive():
 
 
 def test_round_axis_zero_convention_and_hint():
-    """qLDPC-style (round, basis, check_idx) coordinates fail at default axis=-1 with hint and pass at axis=0."""
+    """qLDPC-style (round, basis, check_idx) coordinates fail at axis=-1 with hint and pass at axis=0."""
     import emlint
     from emlint.checks import ALL_CHECKS
 
@@ -127,24 +127,26 @@ def test_round_axis_zero_convention_and_hint():
         "error(0.01) D3 D4",
     ]
     dem_text = "\n".join(dem_lines) + "\n"
-    selected = {
-        "hook_errors": ALL_CHECKS["hook_errors"],
-        "temporal_span": ALL_CHECKS["temporal_span"],
-    }
+    # Registry path: the merged check (both classes) with the declared
+    # pre-merge default axis.
+    selected = {"mechanism_time_span": ALL_CHECKS["mechanism_time_span"]}
 
-    default_report = emlint.check(dem_text, checks=selected)
-    by_name_def = {r.name: r for r in default_report.results}
-    assert not by_name_def["hook_errors"].passed
-    assert not by_name_def["temporal_span"].passed
-    assert by_name_def["hook_errors"].hint is not None
-    assert "round_axis=0" in by_name_def["hook_errors"].hint
-    assert by_name_def["temporal_span"].hint is not None
-    assert "round_axis=0" in by_name_def["temporal_span"].hint
+    default_report = emlint.check(dem_text, checks=selected, context={"round_axis": -1})
+    (res_def,) = default_report.results
+    assert res_def.name == "mechanism_time_span"
+    assert not res_def.passed
+    assert res_def.hint is not None
+    assert "round_axis=0" in res_def.hint
+    classes = {
+        cls
+        for entry in res_def.counter_example_data["classification"]
+        for cls in entry["classes"]
+    }
+    assert classes == {"local", "bulk"}
 
     fixed_report = emlint.check(dem_text, checks=selected, context={"round_axis": 0})
-    by_name_fix = {r.name: r for r in fixed_report.results}
-    assert by_name_fix["hook_errors"].passed
-    assert by_name_fix["temporal_span"].passed
+    (res_fix,) = fixed_report.results
+    assert res_fix.passed
 
     with pytest.raises(ValueError, match="round_axis must be an integer"):
         emlint.check(dem_text, checks=selected, context={"round_axis": True})

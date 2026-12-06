@@ -5,9 +5,8 @@ from __future__ import annotations
 import stim
 
 from emlint.circuits import (
-    check_detector_record_validity,
+    check_record_lookback,
     check_noiseless_detector_determinism,
-    check_observable_record_validity,
     from_circuit,
 )
 
@@ -23,8 +22,7 @@ def test_record_validity_passes_for_resolvable_targets():
     context = from_circuit(
         stim.Circuit("M 0\nDETECTOR rec[-1]\nOBSERVABLE_INCLUDE(0) rec[-1]")
     )
-    assert check_detector_record_validity(context).passed
-    assert check_observable_record_validity(context).passed
+    assert check_record_lookback(context).passed
 
 
 def test_noiseless_determinism_is_explicitly_inconclusive_on_no_variation():

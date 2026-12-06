@@ -15,7 +15,8 @@ from hypothesis import given
 import hypothesis.strategies as st
 
 from emlint.model import ErrorModel, RepeatBlock
-from emlint.checks import _MAX_SHOWN, check_null_mechanism
+from emlint.checks import check_null_mechanism
+from emlint.checks._common import _MAX_SHOWN
 from helpers import _mech, _model, assert_failed
 
 # ---------------------------------------------------------------------------

@@ -13,12 +13,10 @@ coverage:
         target: auto
         threshold: 1%
 
-# Scope the Codecov status to the shipped package. The public release copies
-# only `emlint/`, `tests/`, and `docs/`, so `experimental/**` must not move
-# the project/patch coverage status — but it *is* measured by pytest-cov in
-# the dev repo (see `[tool.coverage.run]` in pyproject.toml, which no longer
-# omits it). Dev-only and generated paths that are not measured at all stay
-# listed here as well.
+# Scope the Codecov status to the `emlint` package. The development
+# repository measures `experimental/` with pytest-cov on purpose, but neither
+# it nor the tests and tooling directories may move the project or patch
+# status.
 ignore:
   - "experimental/**"
   - "tests/**"

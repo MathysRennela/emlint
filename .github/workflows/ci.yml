@@ -69,12 +69,15 @@ jobs:
         if: matrix.python-version == '3.12'
         run: black --check .
 
+      # Parallel (-n auto) halves wall time. Coverage costs ~35% extra, so it
+      # runs on push to main and in the public repo (Codecov), not on every
+      # private-repo PR push.
       - name: Run tests (warnings as errors)
         run: |
-          if [ "${{ matrix.python-version }}" = "3.12" ]; then
-            python -m pytest tests/ -W error -q -m "not slow" --cov=emlint --cov-report=xml
+          if [ "${{ github.event_name }}" = "push" ] || [ "${{ github.repository }}" = "MathysRennela/emlint" ]; then
+            python -m pytest tests/ -W error -q -m "not slow" -n auto --cov=emlint --cov-report=xml
           else
-            python -m pytest tests/ -W error -q -m "not slow"
+            python -m pytest tests/ -W error -q -m "not slow" -n auto
           fi
 
       - name: Check types with ty
@@ -109,7 +112,7 @@ jobs:
           echo "Total runtime: $((end-start))s"
 
       - name: Upload coverage to Codecov
-        if: matrix.python-version == '3.12' && github.repository == 'MathysRennela/emlint'
+        if: github.repository == 'MathysRennela/emlint'
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
         with:
           files: coverage.xml
@@ -139,4 +142,4 @@ jobs:
         run: pip install -e ".[test]"
 
       - name: Run tests (warnings as errors)
-        run: python -m pytest tests/ -W error -q -m "not slow"
+        run: python -m pytest tests/ -W error -q -m "not slow" -n auto

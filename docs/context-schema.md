@@ -1,43 +1,76 @@
-# Context & Provenance Schema (`schema_version = "1"`)
+# Context schema
 
-`emlint` accepts structured context metadata through `emlint.check(..., context=...)`, CLI `--context KEY=VALUE` flags, and `[tool.emlint.context]` in `pyproject.toml`. All keys are validated by `emlint.context.parse_context()` (`ContextSchema`, version `"1"`): **unknown keys and invalid types fail loudly** with `ValueError` (exit code `3` on the CLI) rather than being silently ignored.
+Some checks need facts that a detector error model (DEM) does not carry, such
+as which coordinate holds the round index or how many logical observables the
+code has. You declare these facts as context. There are three ways to pass
+context:
+
+- the command line: `emlint check model.dem --context round_axis=-1`
+  (repeatable);
+- `pyproject.toml`: a `[tool.emlint.context]` table;
+- Python: `emlint.check(..., context={"round_axis": -1})`.
+
+Every key is validated against the schema below (`schema_version = "1"`).
+**An unknown key or an invalid value fails loudly**: a `ValueError` in Python,
+exit code `3` on the command line. A misspelled key such as
+`complete_syndrom` would otherwise silently leave a check without the context
+it needs.
 
 ## Schema fields
 
-| Key | Type (Python / TOML / CLI) | Consuming layers | Meaning |
+The "Used by" column names the checks or commands that read a key. "Recorded
+only" means the key is validated and stored on the report but changes no
+verdict yet.
+
+| Key | Type (Python / TOML / command line) | Used by | Meaning |
 |---|---|---|---|
-| `schema_version` | `str` (`"1"`) | All layers | Optional explicit schema version tag; defaults to `"1"`. Unsupported versions fail loudly. |
-| `circuit_role` | non-empty `str` | `emlint` profiles | Circuit role (e.g. `memory`, `state_preparation`, `post_selected_verification`). |
-| `complete_syndrome` | `bool` (`true`/`false`) | `emlint` (`detectability`) | Asserts detectors form the complete available syndrome. |
-| `decoder` | non-empty `str` | none yet (recorded on the report) | Target downstream decoder family (e.g. `mwpm`, `bp_osd`, `correlated`). |
-| `single_decoding_graph` | `bool` (`true`/`false`) | none yet (recorded on the report; not forwarded to `connectivity`) | Asserts the DEM represents a single decoding graph. |
-| `noise_convention` | non-empty `str` | none yet (recorded on the report) | Declared noise convention (e.g. `independent`). |
-| `dem_assembly` | `bool \| str` | `emlint` (`duplicates`) | Declares how the DEM was assembled (`monolithic` vs `concatenated`). |
-| `round_axis` | `int` (signed) | `emlint` (`hook_errors`, `temporal_span`) | Coordinate index carrying the round/time axis (default `-1`). |
-| `expected_observables` | `int >= 0` | `emlint` (`observable_coverage`) | Expected logical observable count `N` (closes Stim's highest-index inference blind spot). |
-| `expected_detector_ids` | `list[int]` / `frozenset[int]` / CSV | `emlint` (`sensitivity`) | Expected non-negative detector IDs (no duplicates). |
-| `fault_provenance` | non-empty `str` | `emlint`, experimental provenance checks | One of `elementary`, `undecomposed`, `graphlike`, `decomposed`, `transformed`, `unknown`. |
-| `transformation_note` | `str` (may be empty) | `emlint`, experimental provenance checks | Free-text justification when `fault_provenance == "transformed"`. |
-| `circuit_generation_path` | non-empty `str` | `emlint`, `emlint[circuits]` | Source of the circuit that produced the DEM. |
-| `circuit_converter` | non-empty `str` | `emlint`, `emlint[circuits]` | Tool that compiled the circuit into a DEM (e.g. `stim`, `stimcirq`). |
-| `circuit_converter_version` | non-empty `str` | `emlint`, `emlint[circuits]` | Version string of `circuit_converter`. |
-| `input_kind` | non-empty `str` | `emlint[circuits]` (CLI `--circuit`) | Report provenance: input kind (`circuit`); set automatically by `emlint check --circuit`. |
-| `circuit_checks` | non-empty `str` | `emlint[circuits]` (CLI `--circuit`) | Report provenance: comma-separated circuit checks that ran (or `none`); set automatically. |
-| `dem_buildable` | `bool` | `emlint[circuits]` (CLI `--circuit`) | Report provenance: whether the circuit lowered to a DEM; set automatically. |
-| `channel_spec` | `Mapping[str, Any]` (TOML table) | `emlint` (`channel_rate_conversion`) | Declared noise channel (`{"kind": "depolarizing1"\|"depolarizing2"\|"bitflip"\|"phaseflip", "p": <float>, "max_fold": <int>}`). |
-| `allowed_rates` | `Sequence[float]` / CSV | `emlint` (`rate_deviation_outlier`) | Declared DEM-encoded rate snapshot. |
-| `calibration_metadata` | `Mapping[str, Any]` (TOML table) | none yet (validated and recorded only) | Optional hardware calibration / leakage metadata table (string keys). |
-| `declared_alignment` | `Mapping[str, Any]` (TOML table) | none yet (reserved for future checks) | Optional declared detector/observable relabeling metadata (string keys). |
+| `schema_version` | `str` (`"1"`) | all | Optional explicit schema version; defaults to `"1"`. Other versions fail. |
+| `circuit_role` | non-empty `str` | profiles | Circuit role, for example `memory`, `state_preparation`, `post_selected_verification`. Declaring it turns on applicability enforcement. |
+| `complete_syndrome` | `bool` (`true`/`false`) | `detectability` | Asserts that the detectors form the complete available syndrome. Demanded by `detectability` only when `circuit_role` or a profile is declared; `false` always makes it inconclusive. |
+| `decoder` | non-empty `str` | recorded only | Target decoder family, for example `mwpm`, `bp_osd`, `correlated`. |
+| `single_decoding_graph` | `bool` (`true`/`false`) | `connectivity` | Asserts that the DEM is a single decoding graph. `true` makes a disconnected graph an `error` (with or without the `strict-dem` profile); `false` behaves as undeclared. |
+| `noise_convention` | non-empty `str` | recorded only | Declared noise convention, for example `independent`. |
+| `dem_assembly` | `monolithic` or `concatenated` | `duplicates` | How the DEM was assembled. Selects the matching explanation for a shared signature. Any other value exits `3`. |
+| `expected_distance` | `int >= 1` | `distance` (opt-in) | Declared code distance: the target the `distance` check tries to refute. A re-validated logical fault lighter than it fails at `error`; without it `distance` only reports. Never certifies a distance. |
+| `round_axis` | `int` (may be negative) | `mechanism_time_span` | Detector coordinate that holds the round index (Stim's generated circuits: `-1`). `mechanism_time_span`, which replaces `hook_errors` and `temporal_span`, is skipped until it is declared. |
+| `expected_redundancy` | `int >= 0` | `detector_redundancy` | Declared detector redundancy of the code family, for example k/2 for bivariate bicycle codes. Without it `detector_redundancy` is skipped. |
+| `max_load` | finite `float` in `[0, 1]` | `high_probability_mechanisms` (load finding; also the `aggregate_noise_load` alias) | Maximum probability that an odd number of a detector's independent mechanisms fires (their XOR-folded probability). The finding is off when omitted. An explicit value overrides the alias's historical default of `0.5`. |
+| `expected_observables` | `int >= 0` | `observable_coverage` | Expected number of logical observables. Catches an unflipped highest-index observable, which Stim cannot see in DEM text. |
+| `expected_detector_ids` | `list[int]` / `frozenset[int]` / comma-separated string | `sensitivity` | The exact non-negative detector IDs, without duplicates. An empty string is rejected; an explicit empty list (Python or TOML) declares a DEM with no detectors. |
+| `relation_intent` | `derived`, `support_faithful` or `extended` | `emlint relate` | What the DEM is meant to be relative to the circuit. Without it the relation checks are inconclusive. See [`emlint relate`](cli.md#emlint-relate). |
+| `fault_provenance` | non-empty `str` | recorded only | One of `elementary`, `undecomposed`, `graphlike`, `decomposed`, `transformed`, `unknown`. Any other value is invalid configuration (exit `3`). |
+| `transformation_note` | `str` (may be empty) | recorded only | Free-text justification when `fault_provenance` is `transformed`. |
+| `circuit_generation_path` | non-empty `str` | recorded only | Source of the circuit that produced the DEM. |
+| `circuit_converter` | non-empty `str` | recorded only | Tool that compiled the circuit into a DEM, for example `stim` or `stimcirq`. |
+| `circuit_converter_version` | non-empty `str` | recorded only | Version of `circuit_converter`. |
+| `input_kind` | non-empty `str` | circuit mode (`--circuit`) | Report provenance: the input kind (`circuit`). Set automatically by `emlint check --circuit`; declaring it (or `circuit_checks`, `dem_buildable`, `dem_options`) exits `3` on every run. |
+| `circuit_checks` | non-empty `str` | circuit mode (`--circuit`) | Report provenance: the circuit checks that ran, comma-separated (or `none`). Set automatically. |
+| `dem_buildable` | `bool` | circuit mode (`--circuit`) | Report provenance: whether the circuit could be converted to a DEM. Set automatically. |
+| `dem_options` | non-empty `str` | circuit mode (`--circuit`) | Report provenance: the `--dem-option` values used to lower the circuit, as sorted `key=value` pairs joined by commas. Set automatically, only when an option was given. |
+| `channel_spec` | `Mapping[str, Any]` (TOML table) | experimental checks only | Declared noise channel: `{"kind": "depolarizing1"\|"depolarizing2"\|"bitflip"\|"phaseflip", "p": <float>, "max_fold": <int>}`. |
+| `allowed_rates` | `Sequence[float]` / comma-separated string | experimental checks only | Declared set of error rates the DEM may use. |
+| `calibration_metadata` | `Mapping[str, Any]` (TOML table) | recorded only | Optional hardware calibration or leakage metadata (string keys). |
+| `declared_alignment` | `Mapping[str, Any]` (TOML table) | recorded only (reserved) | Optional detector or observable relabeling metadata (string keys). |
 
-## Backward compatibility
+## Validation rules
 
-- Every existing `--context KEY=VALUE` flag and `ErrorModel` attribute (`expected_observables`, `expected_detector_ids`, `fault_provenance`, `transformation_note`, `circuit_generation_path`, `circuit_converter`, `circuit_converter_version`, `channel_spec`, `allowed_rates`) keeps its previous accepted values. String fields still stringify scalar TOML values (e.g. `circuit_converter_version = 1.0` becomes `"1.0"`), as before the schema.
-- **Strict validation:** keys outside the table above now fail with exit code
-  `3` instead of being accepted and ignored. A misspelled key such as
-  `complete_syndrom` would otherwise silently leave a check without the context
-  it needs. Non-scalar values for string fields and non-boolean values for
-  boolean fields (e.g. `complete_syndrome = "yes"`) also fail loudly. No
-  documented context key was removed; unsupported metadata is now rejected
-  rather than silently discarded.
-- A key whose consumer column reads "none yet" is validated and recorded on the report but does not change any check's verdict.
-- Callers may pass either a plain mapping or a pre-validated `emlint.ContextSchema` instance to `emlint.check(..., context=...)`. Fields a context leaves unset never overwrite metadata already present on a model.
+- String fields accept scalar TOML values and parse them as strings, for
+  example `circuit_converter_version = 1.0` is read as `"1.0"`.
+- Non-scalar values for string fields, and non-boolean values for boolean
+  fields (for example `complete_syndrome = "yes"`), fail.
+- In Python you can pass either a plain mapping or a pre-validated
+  `emlint.ContextSchema`. Fields a context leaves unset never overwrite
+  metadata already present on a model.
+
+## Compatibility
+
+- Every context key and `ErrorModel` attribute accepted before the schema
+  (`expected_observables`, `expected_detector_ids`, `fault_provenance`,
+  `transformation_note`, `circuit_generation_path`, `circuit_converter`,
+  `circuit_converter_version`, `channel_spec`, `allowed_rates`) keeps its
+  accepted values.
+- Keys outside the table now fail with exit code `3` instead of being
+  accepted and ignored. No documented key was removed.
+- Since 0.2.7, an empty `expected_detector_ids` string (for example
+  `--context expected_detector_ids=` from an unset shell variable) is
+  rejected instead of declaring "no detectors".

@@ -16,8 +16,9 @@ from __future__ import annotations
 from hypothesis import given
 import hypothesis.strategies as st
 
-import emlint.checks as checks_module
-from emlint.checks import _MAX_SHOWN, check_correctability
+import emlint.checks.signatures as signatures_module
+from emlint.checks import check_correctability
+from emlint.checks._common import _MAX_SHOWN
 from emlint.model import ErrorMechanism, ErrorModel, RepeatBlock
 from helpers import _mech, _model, assert_failed
 
@@ -138,6 +139,54 @@ def test_same_syndrome_different_observables_fails():
     result = check_correctability(_model(m0, m1))
     assert not result.passed
     assert result.severity == "warning"
+
+
+def test_failure_message_explains_the_inherent_distance_two_case():
+    """The message says a conflicting pair is a weight-2 undetectable logical,
+    so a low-distance code always fires (verdict unchanged)."""
+    m0 = _mech(0.1, detectors=frozenset({0}), observables=frozenset({0}))
+    m1 = _mech(0.1, detectors=frozenset({0}), observables=frozenset({1}))
+    result = assert_failed(check_correctability(_model(m0, m1)))
+    assert result.severity == "warning"
+    assert "weight-2 undetectable logical" in result.message
+    assert "distance is at most 2" in result.message
+    assert "D0" in result.counter_example
+
+
+def test_distance_explanation_states_its_hypothesis():
+    """A Stim-parsed distance-3 decomposed DEM fires (union of
+    components), so the message must not claim distance <= 2 unconditionally,
+    nor that every distance-2 code fires."""
+    import stim
+
+    from emlint.frontends import from_stim_dem
+
+    model = from_stim_dem(
+        stim.DetectorErrorModel(
+            "error(0.1) D0 D1 ^ D1 D2 L0\nerror(0.1) D0 D1 D2\nerror(0.1) D1"
+        )
+    )
+    import itertools
+
+    # Minimum undetectable logical over the folded mechanisms is 3: no pair.
+    flat = model.flattened()
+    for w in (1, 2):
+        for combo in itertools.combinations(flat, w):
+            dets: frozenset[int] = frozenset()
+            obs: frozenset[int] = frozenset()
+            for m in combo:
+                dets ^= m.detectors
+                obs ^= m.observables
+            assert dets or not obs
+    result = assert_failed(check_correctability(model))
+    assert result.severity == "warning"
+    assert "D0" in result.counter_example
+    assert "When neither mechanism of a conflicting pair is ^-decomposed" in (
+        result.message
+    )
+    assert "does not by itself bound the distance" in result.message
+    assert "a distance-2 code does not always fire here" in result.message
+    assert "therefore always fires" not in result.message
 
 
 def test_same_syndrome_one_with_no_observable_fails():
@@ -282,13 +331,13 @@ def test_provenance_is_indexed_only_for_rendered_conflicts(monkeypatch):
         mechs.append(_mech(0.1, detectors=frozenset({i}), observables=frozenset({1})))
 
     captured = []
-    original = checks_module._origin_mechanisms
+    original = signatures_module._origin_mechanisms
 
     def capture(model, signatures):
         captured.append(signatures)
         return original(model, signatures)
 
-    monkeypatch.setattr(checks_module, "_origin_mechanisms", capture)
+    monkeypatch.setattr(signatures_module, "_origin_mechanisms", capture)
     result = assert_failed(check_correctability(_model(*mechs)))
 
     assert len(captured) == 1

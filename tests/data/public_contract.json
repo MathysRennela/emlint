@@ -1,0 +1,566 @@
+{
+  "all_checks": [
+    "boundary_symmetry",
+    "connectivity",
+    "correctability",
+    "detectability",
+    "detector_redundancy",
+    "distance",
+    "duplicates",
+    "high_probability_mechanisms",
+    "mechanism_arity",
+    "mechanism_time_span",
+    "null_mechanism",
+    "observable_coverage",
+    "observable_independence",
+    "probability_bounds",
+    "sensitivity"
+  ],
+  "check_aliases": {
+    "aggregate_noise_load": {
+      "canonical": "high_probability_mechanisms",
+      "subset": "load"
+    },
+    "gauge_detectors": {
+      "canonical": "high_probability_mechanisms",
+      "subset": "coin_flip"
+    },
+    "hook_errors": {
+      "canonical": "mechanism_time_span",
+      "subset": "local"
+    },
+    "linear_independence": {
+      "canonical": "observable_independence",
+      "subset": "all"
+    },
+    "temporal_span": {
+      "canonical": "mechanism_time_span",
+      "subset": "bulk"
+    }
+  },
+  "checks": {
+    "boundary_symmetry": {
+      "default": false,
+      "deterministic": false,
+      "scope": "global",
+      "severity": "warning"
+    },
+    "connectivity": {
+      "default": true,
+      "deterministic": true,
+      "scope": "global",
+      "severity": "warning"
+    },
+    "correctability": {
+      "default": true,
+      "deterministic": false,
+      "scope": "cross_scope",
+      "severity": "warning"
+    },
+    "detectability": {
+      "default": true,
+      "deterministic": true,
+      "scope": "template_local",
+      "severity": "error"
+    },
+    "detector_redundancy": {
+      "default": true,
+      "deterministic": false,
+      "scope": "cross_scope",
+      "severity": "warning"
+    },
+    "distance": {
+      "default": false,
+      "deterministic": true,
+      "scope": "global",
+      "severity": "error"
+    },
+    "duplicates": {
+      "default": true,
+      "deterministic": false,
+      "scope": "cross_scope",
+      "severity": "warning"
+    },
+    "high_probability_mechanisms": {
+      "default": true,
+      "deterministic": false,
+      "scope": "cross_scope",
+      "severity": "warning"
+    },
+    "mechanism_arity": {
+      "default": false,
+      "deterministic": false,
+      "scope": "template_local",
+      "severity": "warning"
+    },
+    "mechanism_time_span": {
+      "default": true,
+      "deterministic": false,
+      "scope": "cross_scope",
+      "severity": "warning"
+    },
+    "null_mechanism": {
+      "default": true,
+      "deterministic": false,
+      "scope": "template_local",
+      "severity": "warning"
+    },
+    "observable_coverage": {
+      "default": true,
+      "deterministic": true,
+      "scope": "template_local",
+      "severity": "error"
+    },
+    "observable_independence": {
+      "default": true,
+      "deterministic": false,
+      "scope": "cross_scope",
+      "severity": "warning"
+    },
+    "probability_bounds": {
+      "default": true,
+      "deterministic": true,
+      "scope": "template_local",
+      "severity": "error"
+    },
+    "sensitivity": {
+      "default": true,
+      "deterministic": false,
+      "scope": "template_local",
+      "severity": "warning"
+    }
+  },
+  "cli_flags": {
+    "check": {
+      "--allow-severity-downgrade": {
+        "aliases": [
+          "--allow-severity-downgrade"
+        ],
+        "choices": null,
+        "nargs": 0,
+        "takes_value": false
+      },
+      "--check": {
+        "aliases": [
+          "--check"
+        ],
+        "choices": null,
+        "nargs": null,
+        "takes_value": true
+      },
+      "--circuit": {
+        "aliases": [
+          "--circuit"
+        ],
+        "choices": null,
+        "nargs": 0,
+        "takes_value": false
+      },
+      "--codes": {
+        "aliases": [
+          "--codes"
+        ],
+        "choices": null,
+        "nargs": 0,
+        "takes_value": false
+      },
+      "--context": {
+        "aliases": [
+          "--context"
+        ],
+        "choices": null,
+        "nargs": null,
+        "takes_value": true
+      },
+      "--dem-option": {
+        "aliases": [
+          "--dem-option"
+        ],
+        "choices": null,
+        "nargs": null,
+        "takes_value": true
+      },
+      "--format": {
+        "aliases": [
+          "--format"
+        ],
+        "choices": [
+          "json",
+          "sarif",
+          "text"
+        ],
+        "nargs": null,
+        "takes_value": true
+      },
+      "--ignore": {
+        "aliases": [
+          "--ignore"
+        ],
+        "choices": null,
+        "nargs": null,
+        "takes_value": true
+      },
+      "--localize": {
+        "aliases": [
+          "--localize"
+        ],
+        "choices": null,
+        "nargs": null,
+        "takes_value": true
+      },
+      "--only": {
+        "aliases": [
+          "--only"
+        ],
+        "choices": null,
+        "nargs": null,
+        "takes_value": true
+      },
+      "--pairing-tolerance": {
+        "aliases": [
+          "--pairing-tolerance"
+        ],
+        "choices": null,
+        "nargs": null,
+        "takes_value": true
+      },
+      "--profile": {
+        "aliases": [
+          "--profile"
+        ],
+        "choices": null,
+        "nargs": null,
+        "takes_value": true
+      },
+      "--severity": {
+        "aliases": [
+          "--severity"
+        ],
+        "choices": [
+          "error",
+          "info",
+          "warning"
+        ],
+        "nargs": null,
+        "takes_value": true
+      },
+      "sources": {
+        "aliases": [],
+        "choices": null,
+        "nargs": "+",
+        "takes_value": true
+      }
+    },
+    "relate": {
+      "--context": {
+        "aliases": [
+          "--context"
+        ],
+        "choices": null,
+        "nargs": null,
+        "takes_value": true
+      },
+      "--format": {
+        "aliases": [
+          "--format"
+        ],
+        "choices": [
+          "json",
+          "sarif",
+          "text"
+        ],
+        "nargs": null,
+        "takes_value": true
+      },
+      "--no-approximate-disjoint-errors": {
+        "aliases": [
+          "--approximate-disjoint-errors",
+          "--no-approximate-disjoint-errors"
+        ],
+        "choices": null,
+        "nargs": 0,
+        "takes_value": false
+      },
+      "--no-decompose-errors": {
+        "aliases": [
+          "--decompose-errors",
+          "--no-decompose-errors"
+        ],
+        "choices": null,
+        "nargs": 0,
+        "takes_value": false
+      },
+      "--no-flatten-loops": {
+        "aliases": [
+          "--flatten-loops",
+          "--no-flatten-loops"
+        ],
+        "choices": null,
+        "nargs": 0,
+        "takes_value": false
+      },
+      "--severity": {
+        "aliases": [
+          "--severity"
+        ],
+        "choices": [
+          "error",
+          "info",
+          "warning"
+        ],
+        "nargs": null,
+        "takes_value": true
+      },
+      "circuit": {
+        "aliases": [],
+        "choices": null,
+        "nargs": null,
+        "takes_value": true
+      },
+      "dem": {
+        "aliases": [],
+        "choices": null,
+        "nargs": null,
+        "takes_value": true
+      }
+    },
+    "verify-witness": {
+      "--decompose-errors": {
+        "aliases": [
+          "--decompose-errors"
+        ],
+        "choices": null,
+        "nargs": 0,
+        "takes_value": false
+      },
+      "--format": {
+        "aliases": [
+          "--format"
+        ],
+        "choices": [
+          "json",
+          "text"
+        ],
+        "nargs": null,
+        "takes_value": true
+      },
+      "indices": {
+        "aliases": [],
+        "choices": null,
+        "nargs": null,
+        "takes_value": true
+      },
+      "path": {
+        "aliases": [],
+        "choices": null,
+        "nargs": null,
+        "takes_value": true
+      }
+    }
+  },
+  "context": {
+    "known_keys": [
+      "allowed_rates",
+      "calibration_metadata",
+      "channel_spec",
+      "circuit_checks",
+      "circuit_converter",
+      "circuit_converter_version",
+      "circuit_generation_path",
+      "circuit_role",
+      "complete_syndrome",
+      "declared_alignment",
+      "decoder",
+      "dem_assembly",
+      "dem_buildable",
+      "dem_options",
+      "expected_detector_ids",
+      "expected_distance",
+      "expected_observables",
+      "expected_redundancy",
+      "fault_provenance",
+      "input_kind",
+      "max_load",
+      "noise_convention",
+      "relation_intent",
+      "round_axis",
+      "schema_version",
+      "single_decoding_graph",
+      "transformation_note"
+    ],
+    "schema_version": "1"
+  },
+  "exit_codes": {
+    "clean": 0,
+    "empty_selection": 3,
+    "error": 1,
+    "help": 0,
+    "missing_file": 3,
+    "multi:clean+warning": 2,
+    "multi:error+unparseable": 3,
+    "multi:warning+error": 1,
+    "unparseable": 3,
+    "usage:invalid_choice": 3,
+    "usage:missing_source": 3,
+    "usage:relate_missing_circuit": 3,
+    "usage:unknown_flag": 3,
+    "warning": 2
+  },
+  "property_result_fields": [
+    "name",
+    "passed",
+    "severity",
+    "message",
+    "counter_example",
+    "counter_example_data",
+    "status",
+    "hint",
+    "rule_id"
+  ],
+  "python_api": {
+    "__all__": [
+      "ALL_CHECKS",
+      "CONTEXT_SCHEMA_VERSION",
+      "CheckFn",
+      "ContextSchema",
+      "ContextValue",
+      "DEFAULT_CHECKS",
+      "ErrorModel",
+      "KNOWN_CONTEXT_KEYS",
+      "RELATION_PREDICATES",
+      "RelationPredicateFn",
+      "Report",
+      "WitnessResult",
+      "check",
+      "format_json",
+      "format_text",
+      "parse_context",
+      "relate",
+      "verify_witness"
+    ],
+    "check_signature": "(source: 'stim.DetectorErrorModel | str | Path', checks: 'dict[str, CheckFn] | None' = None, *, context: 'Mapping[str, object] | ContextSchema | None' = None, profile: 'str | None' = None, disabled_checks: 'list[str] | None' = None, allow_severity_downgrade: 'bool' = False) -> 'Report'"
+  },
+  "report_fields": [
+    "applied_overrides",
+    "context",
+    "diagnostics",
+    "disabled_checks",
+    "num_detectors",
+    "num_error_mechanisms",
+    "num_observables",
+    "profile",
+    "results",
+    "unknown_instructions"
+  ],
+  "report_properties": [
+    "any_skipped",
+    "is_vacuous"
+  ],
+  "report_shapes": {
+    "json_multi_target": [
+      "exit_code",
+      "report",
+      "source"
+    ],
+    "json_multi_top_level": [
+      "exit_code",
+      "num_targets",
+      "targets"
+    ],
+    "json_result": {
+      "counter_example": "str",
+      "counter_example_data": {
+        "cause": "str",
+        "conflicts": [
+          {
+            "mixed_decomposition": "bool",
+            "observable_sets": [
+              []
+            ],
+            "syndrome": [
+              "int"
+            ],
+            "witnesses": [
+              {
+                "iteration": [],
+                "mechanism": "str"
+              }
+            ]
+          }
+        ],
+        "mixed_conflict_count": "int",
+        "total_conflicts": "int",
+        "witnesses_truncated": "bool"
+      },
+      "hint": "str",
+      "message": "str",
+      "name": "str",
+      "passed": "bool",
+      "rule_id": "str",
+      "severity": "str",
+      "status": "str"
+    },
+    "json_top_level": {
+      "all_passed": "bool",
+      "any_skipped": "bool",
+      "applied_overrides": {},
+      "context": {},
+      "disabled_checks": [],
+      "has_errors": "bool",
+      "has_inconclusive": "bool",
+      "has_warnings": "bool",
+      "is_vacuous": "bool",
+      "num_detectors": "int",
+      "num_error_mechanisms": "int",
+      "num_observables": "int",
+      "profile": "NoneType",
+      "unknown_instructions": []
+    },
+    "sarif_driver": [
+      "name",
+      "rules"
+    ],
+    "sarif_result": [
+      "level",
+      "locations",
+      "message",
+      "properties",
+      "ruleId"
+    ],
+    "sarif_run": [
+      "invocations",
+      "properties",
+      "results",
+      "tool"
+    ],
+    "sarif_run_properties": [
+      "any_skipped",
+      "applied_overrides",
+      "context",
+      "disabled_checks",
+      "exit_code",
+      "has_inconclusive",
+      "is_vacuous",
+      "num_detectors",
+      "num_error_mechanisms",
+      "num_observables",
+      "profile",
+      "unknown_instructions"
+    ],
+    "sarif_top_level": [
+      "$schema",
+      "runs",
+      "version"
+    ]
+  },
+  "result_statuses": [
+    "inconclusive",
+    "skipped",
+    "verdict"
+  ],
+  "severities": [
+    "error",
+    "info",
+    "warning"
+  ]
+}

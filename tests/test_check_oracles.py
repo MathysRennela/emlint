@@ -18,27 +18,26 @@ from __future__ import annotations
 
 import math
 
-from hypothesis import given, strategies as st
+from hypothesis import given, settings, strategies as st
 
 from emlint.checks import (
-    _observable_distances,
     check_boundary_symmetry,
     check_connectivity,
     check_correctability,
     check_detectability,
-    check_aggregate_noise_load,
-    check_gauge_detectors,
+    check_distance,
     check_duplicates,
     check_high_probability_mechanisms,
-    check_hook_errors,
-    check_temporal_span,
-    check_linear_independence,
+    check_mechanism_time_span,
+    check_detector_redundancy,
+    check_observable_independence,
     check_mechanism_arity,
     check_null_mechanism,
     check_observable_coverage,
     check_probability_bounds,
     check_sensitivity,
 )
+from emlint.checks.graph import _observable_distances
 from emlint.model import ErrorMechanism, ErrorModel, RepeatBlock
 
 _CHECKS = (
@@ -46,13 +45,12 @@ _CHECKS = (
     check_connectivity,
     check_correctability,
     check_detectability,
-    check_aggregate_noise_load,
-    check_gauge_detectors,
+    check_distance,
     check_duplicates,
     check_high_probability_mechanisms,
-    check_hook_errors,
-    check_temporal_span,
-    check_linear_independence,
+    check_mechanism_time_span,
+    check_detector_redundancy,
+    check_observable_independence,
     check_mechanism_arity,
     check_null_mechanism,
     check_observable_coverage,
@@ -67,20 +65,25 @@ def _flat_models(draw):
     mechanisms = []
     for _ in range(mechanism_count):
         mechanisms.append(
-            ErrorMechanism(
-                probability=draw(
-                    st.one_of(
-                        st.floats(
-                            min_value=-0.5,
-                            max_value=1.5,
-                            allow_nan=False,
-                            allow_infinity=False,
-                        ),
-                        st.sampled_from([float("nan"), float("inf"), float("-inf")]),
-                    )
+            _with_repeated_target(
+                draw,
+                ErrorMechanism(
+                    probability=draw(
+                        st.one_of(
+                            st.floats(
+                                min_value=-0.5,
+                                max_value=1.5,
+                                allow_nan=False,
+                                allow_infinity=False,
+                            ),
+                            st.sampled_from(
+                                [float("nan"), float("inf"), float("-inf")]
+                            ),
+                        )
+                    ),
+                    detectors=draw(st.frozensets(st.integers(0, 8))),
+                    observables=draw(st.frozensets(st.integers(0, 4))),
                 ),
-                detectors=draw(st.frozensets(st.integers(0, 8))),
-                observables=draw(st.frozensets(st.integers(0, 4))),
             )
         )
     declared_detectors = draw(st.frozensets(st.integers(0, 10)))
@@ -92,21 +95,42 @@ def _flat_models(draw):
     )
 
 
+def _with_repeated_target(draw, mech: ErrorMechanism) -> ErrorMechanism:
+    """Sometimes mark one detector as written twice in the instruction (the
+    repeated-target finding of duplicates), keeping its oracle branch live."""
+    if mech.detectors and draw(st.booleans()):
+        return ErrorMechanism(
+            mech.probability,
+            mech.detectors,
+            mech.observables,
+            repeated_targets=(f"D{min(mech.detectors)}",),
+        )
+    return mech
+
+
 @st.composite
 def _repeat_models(draw):
     body_count = draw(st.integers(min_value=0, max_value=4))
     body = tuple(
-        ErrorMechanism(
-            probability=draw(
-                st.floats(
-                    min_value=0.0,
-                    max_value=0.9,
-                    allow_nan=False,
-                    allow_infinity=False,
-                )
+        _with_repeated_target(
+            draw,
+            ErrorMechanism(
+                # p = 1 and p = 0.5 are sampled on purpose: the p = 1 warning
+                # of probability_bounds and the coin-flip finding need them.
+                probability=draw(
+                    st.one_of(
+                        st.floats(
+                            min_value=0.0,
+                            max_value=0.9,
+                            allow_nan=False,
+                            allow_infinity=False,
+                        ),
+                        st.sampled_from([0.5, 1.0]),
+                    )
+                ),
+                detectors=draw(st.frozensets(st.integers(0, 3))),
+                observables=draw(st.frozensets(st.integers(0, 2))),
             ),
-            detectors=draw(st.frozensets(st.integers(0, 3))),
-            observables=draw(st.frozensets(st.integers(0, 2))),
         )
         for _ in range(body_count)
     )
@@ -213,14 +237,14 @@ def _mechanism_arity_oracle(model: ErrorModel) -> tuple[bool, str]:
     return (True, "warning")
 
 
-def _linear_independence_oracle(model: ErrorModel) -> tuple[bool, str]:
-    mechs = list(model.flattened())
+def _observable_independence_oracle(model: ErrorModel) -> tuple[bool, str]:
+    """Pass iff the observable rows are independent over GF(2);
+    p = 0 mechanisms never fire and give no support."""
+    mechs = [m for m in model.flattened() if m.probability != 0.0]
     ordered_obs = sorted(model.observables)
-    if not ordered_obs:
-        return (False, "warning")
     if not mechs:
-        if len(ordered_obs) <= 1:
-            return (False, "warning")
+        # Skipped: <= 1 observable, or no declared mechanism at all;
+        # >= 2 observables with only p = 0 mechanisms: dependent (zero rows).
         return (False, "warning")
     rows = []
     for obs in ordered_obs:
@@ -229,7 +253,7 @@ def _linear_independence_oracle(model: ErrorModel) -> tuple[bool, str]:
             if obs in mech.observables:
                 bits |= 1 << j
         rows.append(bits)
-    basis = []
+    basis: list[int] = []
     for row in rows:
         v = row
         for b in basis:
@@ -238,47 +262,20 @@ def _linear_independence_oracle(model: ErrorModel) -> tuple[bool, str]:
         if v:
             basis.append(v)
             basis.sort(reverse=True)
-    rank = len(basis)
-    if rank < len(ordered_obs):
-        return (False, "warning")
+    return (len(basis) == len(ordered_obs), "warning")
+
+
+def _detector_redundancy_oracle(model: ErrorModel) -> tuple[bool, str]:
+    # Context-free invocation: no expected_redundancy, so always skipped.
     return (False, "warning")
 
 
-def _hook_errors_oracle(model: ErrorModel) -> tuple[bool, str]:
-    # Stub: the heuristic depends on geometric coordinates and weight thresholds
-    # that the flat-model oracle inputs do not carry, so it cannot derive a
-    # semantic verdict; the production check is exercised via dedicated tests.
+def _mechanism_time_span_oracle(model: ErrorModel) -> tuple[bool, str]:
+    # Stub: the heuristic depends on a declared round axis, geometric
+    # coordinates and weight thresholds that the oracle inputs do not carry;
+    # without a round axis the check is skipped (passed=False, warning). The
+    # production check is exercised via dedicated tests.
     return (False, "warning")
-
-
-def _temporal_span_oracle(model: ErrorModel) -> tuple[bool, str]:
-    # Stub: see _hook_errors_oracle; temporal-span is convention-dependent.
-    return (False, "warning")
-
-
-def _aggregate_noise_load_oracle(mechanisms) -> bool:
-    for m in mechanisms:
-        if (
-            not math.isfinite(m.probability)
-            or m.probability < 0.0
-            or m.probability > 1.0
-        ):
-            return False
-    by_detector: dict[int, list[float]] = {}
-    for m in mechanisms:
-        seen: set[int] = set()
-        for d in m.detectors:
-            if d in seen:
-                seen.remove(d)
-            else:
-                seen.add(d)
-        for d in seen:
-            by_detector.setdefault(d, []).append(m.probability)
-    for probs in by_detector.values():
-        folded = 0.5 * (1.0 - math.prod(1.0 - 2.0 * p for p in probs)) if probs else 0.0
-        if folded > 0.5:
-            return False
-    return True
 
 
 def _oracle_results(model: ErrorModel) -> dict[str, tuple[bool, str]]:
@@ -295,8 +292,10 @@ def _oracle_results(model: ErrorModel) -> dict[str, tuple[bool, str]]:
         math.isnan(m.probability)
         or not math.isfinite(m.probability)
         or m.probability <= 0.0
+        or m.probability > 1.0
         for m in mechanisms
     )
+    probability_one = any(m.probability == 1.0 for m in mechanisms)
     return {
         "detectability": (
             all(not m.observables or m.detectors for m in mechanisms),
@@ -321,13 +320,21 @@ def _oracle_results(model: ErrorModel) -> dict[str, tuple[bool, str]]:
             ),
             "warning" if not mechanisms else "error",
         ),
+        # p = 1 alone is a warning sub-finding.
         "probability_bounds": (
-            not probability_invalid,
-            "error",
+            not probability_invalid and not probability_one,
+            "warning" if probability_one and not probability_invalid else "error",
         ),
+        # A repeated target is a warning; a collision alone is info.
         "duplicates": (
-            len(signatures) == len(set(signatures)),
-            "warning",
+            len(signatures) == len(set(signatures))
+            and not any(m.repeated_targets for m in mechanisms),
+            (
+                "warning"
+                if len(signatures) == len(set(signatures))
+                or any(m.repeated_targets for m in mechanisms)
+                else "info"
+            ),
         ),
         "correctability": (
             all(
@@ -340,12 +347,17 @@ def _oracle_results(model: ErrorModel) -> dict[str, tuple[bool, str]]:
             all(m.detectors or m.observables for m in mechanisms),
             "warning",
         ),
+        # Two default findings: p > threshold, and the coin-flip finding of the
+        # former gauge_detectors. The load finding runs only with a declared
+        # max_load.
+        # A NaN or negative probability makes it inconclusive (passed=False).
         "high_probability_mechanisms": (
-            all(not (m.probability > 0.3) for m in mechanisms),
-            "warning",
-        ),
-        "gauge_detectors": (
-            all(
+            all(not (m.probability > 0.3) for m in mechanisms)
+            and all(
+                not (math.isnan(m.probability) or m.probability < 0.0)
+                for m in mechanisms
+            )
+            and all(
                 not (
                     abs(m.probability - 0.5) <= 1e-6
                     and not m.observables
@@ -355,21 +367,39 @@ def _oracle_results(model: ErrorModel) -> dict[str, tuple[bool, str]]:
             ),
             "warning",
         ),
-        "aggregate_noise_load": (
-            _aggregate_noise_load_oracle(mechanisms),
-            "warning",
-        ),
-        "hook_errors": _hook_errors_oracle(model),
-        "temporal_span": _temporal_span_oracle(model),
-        "linear_independence": _linear_independence_oracle(model),
+        "mechanism_time_span": _mechanism_time_span_oracle(model),
+        "observable_independence": _observable_independence_oracle(model),
+        "detector_redundancy": _detector_redundancy_oracle(model),
         "mechanism_arity": _mechanism_arity_oracle(model),
+        # A model with no declared mechanism is vacuous: skipped.
         "connectivity": (
-            _connectivity_oracle(model),
+            bool(mechanisms) and _connectivity_oracle(model),
             "warning",
         ),
         "boundary_symmetry": (
             _boundary_symmetry_oracle(model),
             "warning",
+        ),
+        # distance (production check), context-free: report-only
+        # mode fails with a verdict exactly on a zero-detector logical; every
+        # other outcome is a pass, skipped or inconclusive (never a failing
+        # verdict). Compared on that failing-verdict predicate only, see
+        # _assert_matches_oracle; the target-driven oracle is
+        # test_distance_matches_brute_force_minimum_logical.
+        # p = 0 mechanisms are dropped (as Stim does) and an undefined
+        # probability makes the result inconclusive.
+        "distance": (
+            any(
+                not math.isfinite(m.probability) or not 0.0 <= m.probability <= 1.0
+                for m in mechanisms
+            )
+            or not any(
+                m.observables & model.observables
+                and not m.detectors
+                and m.probability != 0.0
+                for m in mechanisms
+            ),
+            "error",
         ),
     }
 
@@ -378,7 +408,60 @@ def _assert_matches_oracle(model: ErrorModel) -> None:
     expected = _oracle_results(model)
     for check in _CHECKS:
         result = check(model)
+        if result.name == "distance":
+            failing_verdict = result.status == "verdict" and not result.passed
+            assert failing_verdict == (not expected["distance"][0])
+            if failing_verdict:
+                assert result.severity == "error"
+            continue
         assert (result.passed, result.severity) == expected[result.name]
+
+
+def _brute_force_min_logical(model: ErrorModel) -> int | None:
+    """Fewest mechanisms whose XOR flips no detector and some observable."""
+    import itertools
+
+    mechs = model.flattened()
+    for w in range(1, len(mechs) + 1):
+        for combo in itertools.combinations(mechs, w):
+            dets: frozenset[int] = frozenset()
+            obs: frozenset[int] = frozenset()
+            for m in combo:
+                dets ^= m.detectors
+                obs ^= m.observables
+            if not dets and obs:
+                return w
+    return None
+
+
+@settings(max_examples=150, deadline=None)
+@given(
+    edges=st.lists(
+        st.tuples(
+            st.frozensets(st.integers(0, 4), min_size=1, max_size=2),
+            st.frozensets(st.integers(0, 1), max_size=1),
+        ),
+        min_size=1,
+        max_size=7,
+    )
+)
+def test_distance_matches_brute_force_minimum_logical(edges) -> None:
+    """Target-driven oracle on graphlike models: refute below, never pass at."""
+    model = ErrorModel(
+        detectors={d for dets, _ in edges for d in dets},
+        observables={o for _, obs in edges for o in obs},
+        error_mechanisms=[ErrorMechanism(0.1, dets, obs) for dets, obs in edges],
+    )
+    w = _brute_force_min_logical(model)
+    if w is None:
+        return
+    below = check_distance(model, w + 1)
+    assert below.status == "verdict" and not below.passed
+    assert below.severity == "error"
+    assert below.counter_example_data is not None
+    assert below.counter_example_data["distance"] == w
+    at = check_distance(model, w)
+    assert not at.passed and at.status == "inconclusive"
 
 
 def test_every_registered_check_has_an_oracle_entry():
@@ -445,3 +528,167 @@ def test_permuting_mechanisms_preserves_each_check_verdict(model):
             reordered.passed,
             reordered.severity,
         )
+
+
+def _gf2_rank(rows: list[int]) -> int:
+    """Rank over GF(2) by plain elimination on the highest set bit."""
+    basis: dict[int, int] = {}
+    for row in rows:
+        v = row
+        while v:
+            top = v.bit_length() - 1
+            if top not in basis:
+                basis[top] = v
+                break
+            v ^= basis[top]
+    return len(basis)
+
+
+def _fold(probs: list[float]) -> float:
+    q = 0.0
+    for p in probs:
+        q = q * (1 - p) + p * (1 - q)
+    return q
+
+
+@settings(deadline=None)
+@given(model=_flat_models(), max_load=st.floats(min_value=0.0, max_value=1.0))
+def test_load_finding_matches_an_independent_fold(model, max_load):
+    """Replaces the deleted aggregate_noise_load oracle: the declared load
+    finding fails exactly on a detector whose XOR fold exceeds max_load, and
+    an undefined probability is never a pass."""
+    mechs = model.flattened()
+    high = any(m.probability > 0.3 for m in mechs)
+    coin = any(
+        abs(m.probability - 0.5) <= 1e-6 and not m.observables and m.detectors
+        for m in mechs
+    )
+    undefined = any(
+        not math.isfinite(m.probability) or not 0.0 <= m.probability <= 1.0
+        for m in mechs
+    )
+    loads: dict[int, list[float]] = {}
+    for m in mechs:
+        for d in m.detectors:
+            loads.setdefault(d, []).append(m.probability)
+    overloaded = not undefined and any(_fold(ps) > max_load for ps in loads.values())
+    result = check_high_probability_mechanisms(model, max_load=max_load)
+    if high or coin or overloaded:
+        assert result.status == "verdict" and not result.passed
+    elif undefined:
+        assert result.status == "inconclusive" and not result.passed
+    else:
+        assert result.passed
+
+
+@settings(deadline=None)
+@given(model=_flat_models(), expected=st.integers(0, 6))
+def test_detector_redundancy_matches_an_independent_rank(model, expected):
+    """Replaces the constant stub: with a declared expectation the verdict is
+    |D| - rank(detector rows) == expected, over mechanisms with p != 0."""
+    mechs = [m for m in model.flattened() if m.probability != 0.0]
+    result = check_detector_redundancy(model, expected_redundancy=expected)
+    if not mechs:
+        assert result.status == "skipped"
+        return
+    obs_rows = [
+        sum(1 << j for j, m in enumerate(mechs) if o in m.observables)
+        for o in sorted(model.observables)
+    ]
+    if _gf2_rank(obs_rows) < len(obs_rows):
+        assert result.status == "skipped"
+        return
+    detectors = set(model.detectors) | {d for m in mechs for d in m.detectors}
+    det_rows = [
+        sum(1 << j for j, m in enumerate(mechs) if d in m.detectors)
+        for d in sorted(detectors)
+    ]
+    redundancy = len(det_rows) - _gf2_rank(det_rows)
+    assert result.status == "verdict"
+    assert result.passed == (redundancy == expected)
+
+
+def _min_logical(mechs: list[ErrorMechanism]) -> int | None:
+    import itertools
+
+    for w in range(1, len(mechs) + 1):
+        for combo in itertools.combinations(mechs, w):
+            dets: frozenset[int] = frozenset()
+            obs: frozenset[int] = frozenset()
+            for m in combo:
+                dets ^= m.detectors
+                obs ^= m.observables
+            if not dets and obs:
+                return w
+    return None
+
+
+@settings(max_examples=150, deadline=None)
+@given(
+    edges=st.lists(
+        st.tuples(
+            st.frozensets(st.integers(0, 4), min_size=1, max_size=3),
+            st.frozensets(st.integers(0, 2), max_size=2),
+            st.sampled_from([0.1, 0.1, 0.1, 0.0]),
+        ),
+        min_size=1,
+        max_size=6,
+    ),
+    above=st.integers(1, 3),
+)
+def test_distance_target_oracle_with_hyperedges_and_observables(edges, above):
+    """Extends the target oracle to hyperedges, several observables, p = 0
+    mechanisms and models without any logical: a declared
+    target above the true minimum is refuted with a witness of that weight
+    (the search depth raised past the default recall limit of 4); at
+    or below it, or with no logical at all, it is never a failing verdict."""
+    mechs = [ErrorMechanism(p, dets, obs) for dets, obs, p in edges]
+    model = ErrorModel(
+        detectors={d for m in mechs for d in m.detectors},
+        observables={o for m in mechs for o in m.observables},
+        error_mechanisms=mechs,
+    )
+    w = _min_logical([m for m in mechs if m.probability != 0.0])
+    if not model.observables:
+        assert check_distance(model, above).status == "skipped"
+        return
+    if w is None:
+        for target in (1, 2, 5):
+            r = check_distance(model, target)
+            assert not (r.status == "verdict" and not r.passed)
+        return
+    # The default search depth is 4 (the documented recall limit); with at
+    # most six mechanisms a depth of 6 is exhaustive within budget.
+    below = check_distance(model, w + above, max_search_weight=6)
+    assert below.status == "verdict" and not below.passed
+    assert below.counter_example_data is not None
+    assert len(below.counter_example_data["witness"]) == w
+    at = check_distance(model, w)
+    assert not at.passed and at.status != "verdict"
+
+
+@settings(max_examples=150, deadline=None)
+@given(
+    edges=st.lists(
+        st.tuples(
+            st.frozensets(st.integers(0, 4), min_size=1, max_size=3),
+            st.frozensets(st.integers(0, 1), max_size=1),
+        ),
+        min_size=1,
+        max_size=6,
+    )
+)
+def test_report_only_distance_never_passes_a_hypergraph(edges):
+    """Without a target, a pass is reserved for graphlike DEMs
+    (where the value is exact); a hypergraph DEM is never a pass."""
+    mechs = [ErrorMechanism(0.1, dets, obs) for dets, obs in edges]
+    model = ErrorModel(
+        detectors={d for m in mechs for d in m.detectors},
+        observables={o for m in mechs for o in m.observables},
+        error_mechanisms=mechs,
+    )
+    r = check_distance(model)
+    if r.passed:
+        assert all(len(m.detectors) <= 2 for m in mechs)
+        w = _min_logical(mechs)
+        assert w is not None and f"distance of this DEM is {w} " in r.message

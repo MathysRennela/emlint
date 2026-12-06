@@ -9,11 +9,9 @@ from __future__ import annotations
 import stim
 
 from emlint.circuits import (
-    check_detector_record_validity,
+    check_record_lookback,
     check_irreducible_hook_excess,
     check_noiseless_detector_determinism,
-    check_observable_record_validity,
-    check_rec_target_validity,
     from_circuit,
 )
 
@@ -32,11 +30,7 @@ def test_rec_target_validity_passes_on_generated_circuits():
     for task in TASKS:
         for d in (3, 5):
             circuit = _circuit(task, distance=d)
-            for fn in (
-                check_rec_target_validity,
-                check_detector_record_validity,
-                check_observable_record_validity,
-            ):
+            for fn in (check_record_lookback,):
                 result = fn(circuit)
                 assert result.passed is True, (
                     task,

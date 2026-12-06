@@ -8,7 +8,8 @@ import pytest
 import stim
 
 import emlint
-from emlint.checks import _observable_distances, check_boundary_symmetry
+from emlint.checks import check_boundary_symmetry
+from emlint.checks.graph import _observable_distances
 from emlint.frontends import from_stim_dem
 from emlint.model import ErrorMechanism, ErrorModel, RepeatBlock
 from helpers import _mech, _model, assert_failed
@@ -160,6 +161,7 @@ def test_imbalanced_observable_distances_fail():
     assert r.status == "verdict"
     assert "L1 distance 2 vs L0 distance 0" in r.counter_example
     assert r.counter_example_data == {
+        "cause": "imbalanced_observable_distances",
         "distances": {0: 0, 1: 2},
         "imbalance": 2,
         "max_imbalance": 0,

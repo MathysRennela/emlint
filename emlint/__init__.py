@@ -1,3 +1,26 @@
+"""emlint: a static linter for Stim detector error models (DEMs).
+
+``emlint.check`` parses a DEM, runs a battery of property checks and returns a
+``Report``. The package is layered; each layer imports only the layers below
+it:
+
+- ``model``: the ``ErrorModel`` representation of a DEM.
+- ``frontends``: converting a ``stim.DetectorErrorModel`` into an
+  ``ErrorModel``.
+- ``context``: the typed context schema (provenance and calibration claims).
+- ``checks``: the DEM property checks and their registry.
+- ``profiles``: named check selections and applicability rules.
+- ``report``: ``PropertyResult``, ``Report`` and the text, JSON and SARIF
+  formatters.
+- ``relate``: comparing a DEM with the reference DEM of a circuit.
+- ``witness``: verifying a claimed logical-fault witness.
+- ``testing``: assertion helpers for test suites.
+- ``cli``: the ``emlint`` command.
+
+The subpackages ``circuits`` (circuit-level checks), ``codes`` (code-level
+checks) and ``agent`` (an MCP server) build on the DEM layer.
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -11,16 +34,17 @@ import stim
 from emlint import frontends
 from emlint.checks import (
     ALL_CHECKS,
+    CHECK_ALIASES,
+    CHECK_SUBSET_RUNNERS,
+    CheckAlias,
+    CHECK_SPECS,
     DEFAULT_CHECKS,
-    check_boundary_symmetry,
-    check_connectivity,
-    check_correctability,
-    check_detectability,
-    check_duplicates,
-    check_null_mechanism,
-    check_observable_coverage,
-    check_probability_bounds,
-    check_sensitivity,
+    CheckSpec,
+    canonical_check_name,
+)
+from emlint.checks.registry import (
+    _CHECK_SUBSET_COMBINERS,
+    _OPT_IN_SUBSETS,
 )
 from emlint.context import (
     CONTEXT_SCHEMA_VERSION,
@@ -34,12 +58,9 @@ from emlint.model import (
     RepeatBlock,
 )
 from emlint.report import CheckFn, PropertyResult, Report, format_json, format_text
+from emlint.relate import RELATION_PREDICATES, RelationPredicateFn, relate
 from emlint.profiles import ContextValue, Profile
-
-_CROSS_SCOPE_CHECKS = {
-    check_duplicates,
-    check_correctability,
-}
+from emlint.witness import WitnessResult, verify_witness
 
 
 def _is_optimized_builtin(name: str, fn: CheckFn) -> bool:
@@ -177,7 +198,19 @@ class _ReadOnlyModelView:
             object.__setattr__(self, "_validated", True)
 
     def iter_flattened(self):
-        """Lazily yield absolute mechanisms from the source model."""
+        """Yield absolute mechanisms, reusing the shared expansion when built.
+
+        Once another check has materialized the dispatcher's flat tuple,
+        re-walking (and re-validating) the source tree would repeat the most
+        expensive step of the run for an identical sequence.
+        Before that, stream from the source so a streaming-only battery never
+        materializes the expansion.
+        """
+        cache = self._cache
+        if cache is not None and cache._flat is not None:
+            return iter(cache._flat)
+        if self._validated:
+            return self._source._iter_flattened_unchecked()
         return self._source.iter_flattened()
 
     def flattened(self) -> tuple[ErrorMechanism, ...]:
@@ -215,15 +248,164 @@ __all__ = [
     "CONTEXT_SCHEMA_VERSION",
     "DEFAULT_CHECKS",
     "KNOWN_CONTEXT_KEYS",
+    "RELATION_PREDICATES",
     "CheckFn",
     "ContextSchema",
+    "ContextValue",
     "ErrorModel",
+    "RelationPredicateFn",
     "Report",
+    "WitnessResult",
     "check",
     "format_json",
     "format_text",
     "parse_context",
+    "relate",
+    "verify_witness",
 ]
+
+
+def _resolve_aliases(
+    checks: dict[str, CheckFn],
+    disabled_checks: list[str] | None,
+    round_axis: int | None = None,
+) -> tuple[dict[str, CheckFn], dict[str, tuple[CheckFn, str]]]:
+    """Replace deprecated alias names by their canonical check.
+
+    An alias key in *checks* (``hook_errors``) whose value is a built-in (the
+    old function, the alias runner or the canonical check) selects the
+    canonical check restricted to the alias's class; the canonical name
+    selects its default classes, in union with the classes its aliases
+    select. A name in *disabled_checks* is excluded from the battery: a
+    canonical name removes the whole check (however it was selected), an
+    alias removes its class from a canonical check that would otherwise run.
+    A custom function registered under a canonical name is never replaced by
+    an alias runner; the alias is then ignored, with a note. Returns the
+    resolved battery and, per canonical name that an alias touched, the
+    function to run and the deprecation note to show.
+    """
+    resolved: dict[str, CheckFn] = {}
+    subsets: dict[str, set[str]] = {}
+    notes: dict[str, list[str]] = {}
+    # The old function of a time-span alias had the default round_axis=-1;
+    # the merged check needs a declared axis, and the note says so.
+    legacy_round_axis: set[str] = set()
+
+    def default_subsets(canonical: str) -> set[str]:
+        # The classes the canonical check runs on its own: an opt-in class
+        # (load, under a declared max_load) is never implied by selecting or
+        # ignoring a sibling alias.
+        return set(CHECK_SUBSET_RUNNERS[canonical]) - _OPT_IN_SUBSETS.get(
+            canonical, frozenset()
+        )
+
+    def note(canonical: str, text: str) -> None:
+        listed = notes.setdefault(canonical, [])
+        if text not in listed:
+            listed.append(text)
+
+    aliased: list[tuple[str, CheckAlias, CheckFn]] = []
+    for name, fn in checks.items():
+        alias = CHECK_ALIASES.get(name)
+        if alias is not None and fn in (
+            alias.legacy_fn,
+            alias.runner,
+            ALL_CHECKS[alias.canonical],
+        ):
+            aliased.append((name, alias, fn))
+            continue
+        resolved[name] = fn
+        if name in CHECK_SUBSET_RUNNERS and fn is ALL_CHECKS[name]:
+            subsets.setdefault(name, set()).update(default_subsets(name))
+    for name, alias, fn in aliased:
+        canonical = alias.canonical
+        if canonical in resolved and resolved[canonical] is not ALL_CHECKS[canonical]:
+            # A caller's own function under the canonical name wins.
+            note(
+                canonical,
+                f"deprecated alias {name!r} ignored: a custom function is "
+                f"registered under {canonical!r}",
+            )
+            continue
+        note(canonical, f"deprecated alias {name!r} selected")
+        resolved.setdefault(canonical, ALL_CHECKS[canonical])
+        subsets.setdefault(canonical, set()).add(alias.subset)
+        if fn is alias.legacy_fn and CHECK_SPECS[canonical].accepts_round_axis:
+            legacy_round_axis.add(canonical)
+    for name in dict.fromkeys(disabled_checks or ()):
+        alias = CHECK_ALIASES.get(name)
+        if alias is None:
+            resolved.pop(name, None)
+            continue
+        canonical = alias.canonical
+        if canonical not in resolved:
+            continue
+        if resolved[canonical] is not ALL_CHECKS[canonical]:
+            continue
+        current = subsets.setdefault(canonical, default_subsets(canonical))
+        current.discard(alias.subset)
+        note(canonical, f"deprecated alias {name!r} ignored")
+        if not current:
+            del resolved[canonical]
+    runs: dict[str, tuple[CheckFn, str]] = {}
+    for canonical, alias_notes in notes.items():
+        if canonical not in resolved:
+            continue
+        if resolved[canonical] is not ALL_CHECKS[canonical]:
+            runs[canonical] = (
+                resolved[canonical],
+                f" Deprecation: {', '.join(alias_notes)}. Use {canonical!r}; "
+                "the old name will be removed.",
+            )
+            continue
+        current = subsets[canonical]
+        combiner = _CHECK_SUBSET_COMBINERS.get(canonical)
+        if current == default_subsets(canonical):
+            fn = ALL_CHECKS[canonical]
+            scope = (
+                "its default classes" if canonical in _OPT_IN_SUBSETS else "all classes"
+            )
+        elif len(current) == 1:
+            (subset,) = current
+            fn = CHECK_SUBSET_RUNNERS[canonical][subset]
+            scope = f"the {subset} class only"
+        else:
+            # Several (but not all) findings of a check with more than two.
+            assert combiner is not None
+            fn = combiner(frozenset(current))
+            scope = "the " + ", ".join(sorted(current)) + " classes"
+        if canonical in legacy_round_axis and round_axis is None:
+            scope += (
+                " (the old function's default round_axis=-1 is not applied: "
+                "declare round_axis)"
+            )
+        runs[canonical] = (
+            fn,
+            f" Deprecation: {', '.join(alias_notes)}; selects {canonical} on "
+            f"{scope}. Use {canonical!r}; the old name will be removed.",
+        )
+    return resolved, runs
+
+
+def _profile_battery(profile_obj: Profile) -> dict[str, CheckFn]:
+    """The checks a profile enables, in registry order, aliases last.
+
+    Names outside the production registry (experimental checks) are recorded
+    by the profile for documentation only and do not run.
+    """
+    enabled = profile_obj.enabled_checks
+    battery = {name: ALL_CHECKS[name] for name in ALL_CHECKS if name in enabled}
+    for name in enabled:
+        if name in CHECK_ALIASES:
+            battery[name] = ALL_CHECKS[CHECK_ALIASES[name].canonical]
+    return battery
+
+
+# An empty battery would produce a vacuous all-passed report: invalid input.
+_NO_CHECKS_SELECTED = (
+    "no checks selected: the check selection is empty (after disabled_checks); "
+    "pass checks=None for the default battery or name at least one check"
+)
 
 
 def _resolve_profile_checks(
@@ -242,18 +424,20 @@ def _resolve_profile_checks(
                 f"Unknown profile {profile!r}. Available: {', '.join(PROFILES)}."
             )
         profile_obj = PROFILES[profile]
+        enabled = {canonical_check_name(n) for n in profile_obj.enabled_checks}
         if checks is ALL_CHECKS or checks is DEFAULT_CHECKS:
-            checks = {
-                name: ALL_CHECKS[name]
-                for name in profile_obj.enabled_checks
-                if name in ALL_CHECKS
-            }
-        elif not set(checks) <= set(profile_obj.enabled_checks):
+            # A deprecated alias in a (custom) profile selects its class of
+            # the canonical check; it is never dropped silently.
+            checks = _profile_battery(profile_obj)
+        elif not {canonical_check_name(n) for n in checks} <= enabled:
+            outside = {canonical_check_name(n) for n in checks} - enabled
             raise ValueError(
-                f"checks {sorted(set(checks) - set(profile_obj.enabled_checks))} "
+                f"checks {sorted(outside)} "
                 f"are outside profile {profile!r}; drop the profile or the "
                 "explicit check selection."
             )
+    if not checks:
+        raise ValueError(_NO_CHECKS_SELECTED)
     return checks, profile_obj
 
 
@@ -285,9 +469,11 @@ def check(
         A ``stim.DetectorErrorModel``, a ``pathlib.Path`` or string path to a
         ``.dem`` file, or a raw DEM string. Existing string paths are retained
         for backward compatibility; use an explicit ``Path`` when the input
-        could be ambiguous.
+        could be ambiguous. The empty string is the empty DEM text (a vacuous
+        report), never the current directory.
     checks:
-        Dict of ``{name: check_fn}`` to run. Defaults to ``DEFAULT_CHECKS``;
+        Dict of ``{name: check_fn}`` to run; must not be empty. Defaults to
+        ``DEFAULT_CHECKS``;
         decoder-family-specific checks such as ``mechanism_arity`` remain
         available through ``ALL_CHECKS``, an explicit selection, or a profile.
     context:
@@ -320,6 +506,8 @@ def check(
     ValueError
         If the DEM text (from a file or a raw string) cannot be parsed by
         ``stim``.
+        Also raised when the check selection is empty: ``checks={}``, or a
+        selection that *disabled_checks* empties (``"no checks selected"``).
     TypeError
         If *source* is not a ``stim.DetectorErrorModel``, ``pathlib.Path``, or
         ``str``.
@@ -348,7 +536,9 @@ def check(
         # a valid DEM or an existing filename.
         path = Path(source)
         try:
-            is_path = path.exists()
+            # Path("") is the current directory: the empty string is the
+            # empty DEM text, as for stim.DetectorErrorModel("").
+            is_path = source != "" and path.exists()
         except OSError:
             is_path = False
         if is_path:
@@ -394,15 +584,23 @@ def _check_model(
     """Run the dispatcher on an already-built model (shared by check() and
     ``emlint.testing``, so both paths apply identical gates, cascades, and
     disclosures)."""
-    dem_assembly = parsed_context.dem_assembly
     round_axis = parsed_context.round_axis
+    expected_distance = parsed_context.expected_distance
+    expected_redundancy = parsed_context.expected_redundancy
+    max_load = parsed_context.max_load
+    single_decoding_graph = parsed_context.single_decoding_graph
+    if "aggregate_noise_load" in (disabled_checks or ()):
+        max_load = None
+    checks, alias_runs = _resolve_aliases(checks, disabled_checks, round_axis)
+    if not checks:
+        raise ValueError(_NO_CHECKS_SELECTED)
 
     has_repeats = any(isinstance(item, RepeatBlock) for item in model.error_mechanisms)
     model._validate_tree()
     use_flattened_path = not has_repeats
 
     needs_cross_scope_cache = has_repeats or any(
-        _is_optimized_builtin(name, fn) and fn in _CROSS_SCOPE_CHECKS
+        _is_optimized_builtin(name, fn) and CHECK_SPECS[name].shares_flatten_cache
         for name, fn in checks.items()
     )
     cache = _FlattenCache(model) if needs_cross_scope_cache else None
@@ -442,20 +640,28 @@ def _check_model(
             )
         )
     applied_overrides: dict[str, str] = {}
-    profile_overrides = dict(profile_obj.severity_overrides) if profile_obj else {}
-    from emlint.profiles import applicability_skip, validate_severity_override
-
-    substrate_providers = frozenset(
-        {
-            "detectability",
-            "observable_coverage",
-            "probability_bounds",
-            "connectivity",
-        }
+    profile_overrides = (
+        {canonical_check_name(k): v for k, v in profile_obj.severity_overrides}
+        if profile_obj
+        else {}
+    )
+    from emlint.profiles import (
+        applicability_skip,
+        apply_severity_override,
+        validate_severity_override,
     )
 
+    substrate_providers = frozenset(
+        name for name, spec in CHECK_SPECS.items() if spec.substrate
+    )
+
+    # Applicability reads the parsed context, never the raw mapping: a value
+    # the schema accepts (``complete_syndrome="true"``) must count as declared,
+    # and a key set to None counts as undeclared, exactly as for ContextSchema.
+    applicability_context = parsed_context.to_dict()
+
     def _run_one(name: str, fn: CheckFn) -> PropertyResult:
-        skip = applicability_skip(name, run_context, profile_obj)
+        skip = applicability_skip(name, applicability_context, profile_obj)
         if skip is not None:
             # A declared unsupported circuit role reports a plain exit-neutral
             # skip (the user affirmatively declared the DEM's domain). Missing
@@ -475,12 +681,28 @@ def _check_model(
                 message=f"{skip_status}: {skip_reason}",
                 status=skip_status,
             )
+        spec: CheckSpec | None = CHECK_SPECS.get(name)
         is_exact_builtin = _is_optimized_builtin(name, fn)
+        if name in alias_runs:
+            # A deprecated alias restricts the built-in to one subset; it
+            # keeps the built-in's shared view and round_axis routing.
+            fn = alias_runs[name][0]
         if is_exact_builtin:
+            assert spec is not None
             view = flat_model if use_flattened_path else proxy
             assert view is not None
-            if round_axis is not None and name in ("hook_errors", "temporal_span"):
+            if round_axis is not None and spec.accepts_round_axis:
                 res = fn(view, round_axis=round_axis)
+            elif expected_distance is not None and spec.accepts_expected_distance:
+                res = fn(view, expected_distance)
+            elif expected_redundancy is not None and spec.accepts_expected_redundancy:
+                res = fn(view, expected_redundancy=expected_redundancy)
+            elif max_load is not None and spec.accepts_max_load:
+                res = fn(view, max_load=max_load)
+            elif single_decoding_graph is True and spec.accepts_single_decoding_graph:
+                # Only ``true`` is forwarded: a declared ``false`` behaves as
+                # undeclared, so it never silences connectivity.
+                res = fn(view, single_decoding_graph=True)
             else:
                 res = fn(view)
         elif use_flattened_path:
@@ -489,12 +711,11 @@ def _check_model(
         else:
             assert cache is not None
             res = fn(_defensive_model(model, list(cache.get())))
-        if name == "duplicates":
-            # The dem_assembly context gate selects the duplicates claim that
-            # matches what the caller knows about the DEM's origin
-            from emlint.checks import apply_duplicates_dem_assembly
-
-            apply_duplicates_dem_assembly(res, dem_assembly)
+        if spec is not None and spec.finalize is not None:
+            # Declared per-check context hook: e.g. the dem_assembly
+            # gate selects the duplicates claim matching what the caller knows
+            # about the DEM's origin.
+            spec.finalize(res, parsed_context)
         # Apply profile-declared severity overrides after the check ran.
         # Downgrades are rejected here unless explicitly opted into via
         # allow_severity_downgrade — the same gate the CLI enforces for config
@@ -505,14 +726,9 @@ def _check_model(
             validate_severity_override(
                 name, target, allow_downgrade=allow_severity_downgrade
             )
-            if res.status == "verdict":
-                applied_overrides[name] = res.severity
-                if target == "error":
-                    res.severity = "error"
-                elif target == "info":
-                    res.severity = "info"
-                else:
-                    res.severity = "warning"
+            original = apply_severity_override(res, target)
+            if original is not None:
+                applied_overrides[name] = original
         return res
 
     # Run the four deterministic substrate providers first so any error-severity
@@ -553,6 +769,8 @@ def _check_model(
         else:
             results_by_name[name] = _run_one(name, fn)
 
+    for name, (_fn, note) in alias_runs.items():
+        results_by_name[name].message += note
     results.extend(results_by_name[name] for name in checks)
     return Report(
         results=results,

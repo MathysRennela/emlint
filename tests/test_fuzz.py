@@ -111,7 +111,9 @@ def _flatten_mech_obs(item: ErrorMechanism | RepeatBlock) -> set[int]:
 
 
 @given(model=model_strategy())
-@settings(max_examples=200)
+# No per-example deadline: ``distance`` (in ALL_CHECKS) runs a
+# bounded search limited by its own time budget, often above 200 ms here.
+@settings(max_examples=200, deadline=None)
 def test_all_checks_never_crash_on_random_tree(model: ErrorModel) -> None:
     """Every production check returns a PropertyResult without raising."""
     for name, fn in ALL_CHECKS.items():
@@ -125,7 +127,9 @@ def test_all_checks_never_crash_on_random_tree(model: ErrorModel) -> None:
 
 
 @given(model=model_strategy())
-@settings(max_examples=200)
+# No per-example deadline: ``distance`` (in ALL_CHECKS) runs a
+# bounded search limited by its own time budget, often above 200 ms here.
+@settings(max_examples=200, deadline=None)
 def test_dispatcher_matches_flattened_oracle_on_random_tree(model: ErrorModel) -> None:
     """The dispatcher verdict agrees with running checks on the flat model."""
     flat = ErrorModel(

@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 from hypothesis import given
 import hypothesis.strategies as st
+import stim
 
 import emlint
 from emlint.checks import ALL_CHECKS
@@ -131,11 +132,50 @@ def test_missing_required_context_yields_inconclusive_for_error_check():
     assert "complete_syndrome" in detectability.message
 
 
-def test_partial_context_declaration_makes_requirements_explicit():
-    """Declaring *any* context opts the run into applicability enforcement."""
-    report = emlint.check("error(0.1) L0", context={"noise_convention": "independent"})
+def test_role_declaration_makes_requirements_explicit():
+    """Declaring a role opts the run into the check's required claims.
+
+    Any context key used to; the trigger is now restricted to role keys
+    (``circuit_role``) and profiles.
+    """
+    report = emlint.check("error(0.1) L0", context={"circuit_role": "memory"})
     detectability = next(r for r in report.results if r.name == "detectability")
     assert detectability.status == "inconclusive"
+    assert "missing required context: complete_syndrome" in detectability.message
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        {"noise_convention": "independent"},
+        {"round_axis": -1},
+        {"expected_observables": 1},
+    ],
+)
+def test_data_keys_alone_do_not_demand_complete_syndrome(context):
+    """Data keys alone leave detectability's verdict in place."""
+    report = emlint.check("error(0.1) L0", context=context)
+    detectability = next(r for r in report.results if r.name == "detectability")
+    assert detectability.status == "verdict"
+    assert not detectability.passed and detectability.severity == "error"
+
+
+def test_round_axis_alone_keeps_clean_surface_code_exit_zero():
+    """The evidence case: a clean d=3 surface code with only
+    ``round_axis=-1`` declared used to exit 2 (detectability inconclusive)."""
+    circuit = stim.Circuit.generated(
+        "surface_code:rotated_memory_z",
+        distance=3,
+        rounds=3,
+        after_clifford_depolarization=0.001,
+    )
+    report = emlint.check(
+        circuit.detector_error_model(decompose_errors=True),
+        context={"round_axis": -1},
+    )
+    detectability = next(r for r in report.results if r.name == "detectability")
+    assert detectability.status == "verdict" and detectability.passed
+    assert not any(r.status == "inconclusive" for r in report.results)
 
 
 def test_state_preparation_with_explicit_syndrome_claim_gets_verdict():
@@ -215,7 +255,7 @@ def test_info_override_requires_allow_downgrade_and_applies(monkeypatch):
     )
     monkeypatch.setitem(PROFILES, "audit-info", prof)
     report = emlint.check(
-        "detector D0\nerror(0.1) D0\nerror(0.2) D0\n",
+        "detector D0\nerror(0.1) D0\nerror(0.2) D0 D0 D0\n",
         profile="audit-info",
         allow_severity_downgrade=True,
     )
@@ -228,12 +268,14 @@ def test_info_override_requires_allow_downgrade_and_applies(monkeypatch):
     assert not report.has_warning_verdicts()
 
 
-def test_applicability_skip_reason_direct():
-    reason = applicability_skip_reason(
-        "detectability", {"circuit_role": "encoding"}, None
-    )
+def test_applicability_skip_reason_is_deprecated_but_still_answers():
+    with pytest.warns(DeprecationWarning, match="applicability_skip"):
+        reason = applicability_skip_reason(
+            "detectability", {"circuit_role": "encoding"}, None
+        )
     assert reason is not None and "complete_syndrome" in reason
-    assert applicability_skip_reason("sensitivity", {}, None) is None
+    with pytest.warns(DeprecationWarning):
+        assert applicability_skip_reason("sensitivity", {}, None) is None
 
 
 def test_applicability_skip_status_splits_the_two_skip_sources():
@@ -305,19 +347,22 @@ def test_detectability_verdict_or_skip_never_silent_pass(role, complete):
         st.sampled_from(["mwpm", "correlated", "independent", "adversarial"]),
     )
 )
-def test_non_role_context_still_enforces_syndrome_requirement(extra):
-    """Any non-empty declared context opts into applicability enforcement."""
+def test_non_role_context_does_not_enforce_syndrome_requirement(extra):
+    """Non-role context alone does not opt into the required claims.
+
+    Only a role key
+    (``circuit_role``) or a profile makes detectability demand
+    ``complete_syndrome``; before, any non-empty context did.
+    """
     context: dict[str, bool | str] = dict(extra)
     report = emlint.check("error(0.1) L0", context=context)
     detectability = next(r for r in report.results if r.name == "detectability")
-    if not context or "complete_syndrome" not in context:
-        # Empty context = default invocation (no enforcement); any non-empty
-        # declaration without complete_syndrome yields an inconclusive result
-        # (detectability is error-severity).
-        expected = "verdict" if not context else "inconclusive"
-        assert detectability.status == expected
-    else:
-        assert detectability.status == "verdict"
+    assert detectability.status == "verdict"
+    with_role = emlint.check(
+        "error(0.1) L0", context={**context, "circuit_role": "memory"}
+    )
+    detectability = next(r for r in with_role.results if r.name == "detectability")
+    assert detectability.status == "inconclusive"
 
 
 # ---------------------------------------------------------------------------
@@ -425,3 +470,100 @@ def test_validate_severity_override_downgrade_rejected():
 def test_validate_severity_override_downgrade_allowed():
     """A downgrade with allow_downgrade=True must pass."""
     validate_severity_override("observable_coverage", "warning", allow_downgrade=True)
+
+
+def test_custom_profile_alias_runs_its_class(monkeypatch):
+    """A deprecated alias in a custom profile is never dropped silently."""
+    prof = Profile(
+        name="audit-alias",
+        description="test profile enabling a deprecated alias",
+        enabled_checks=("detectability", "gauge_detectors"),
+    )
+    monkeypatch.setitem(PROFILES, "audit-alias", prof)
+    report = emlint.check(
+        "detector D0\nerror(0.5) D0\nerror(0.1) D0 L0", profile="audit-alias"
+    )
+    names = [r.name for r in report.results]
+    assert names == ["detectability", "high_probability_mechanisms"]
+    hpm = report.results[1]
+    assert not hpm.passed
+    assert "deprecated alias 'gauge_detectors' selected" in hpm.message
+
+
+def test_custom_function_under_canonical_name_is_kept():
+    """An alias never replaces a caller's own function."""
+    from emlint.report import PropertyResult
+
+    def custom(model):
+        return PropertyResult(
+            name="mechanism_time_span", passed=True, severity="warning", message="mine"
+        )
+
+    from emlint.checks import check_hook_errors
+
+    for checks in (
+        {"mechanism_time_span": custom, "hook_errors": check_hook_errors},
+        {"hook_errors": check_hook_errors, "mechanism_time_span": custom},
+    ):
+        report = emlint.check("error(0.1) D0 L0", checks=checks)
+        (res,) = report.results
+        assert res.message.startswith("mine")
+        assert "custom function is registered" in res.message
+
+
+def test_deprecation_note_is_once_per_alias_and_neutral():
+    """Duplicate entries give one note; the note does not claim the
+    check ran (a substrate failure suppresses it)."""
+    report = emlint.check(
+        "error(0.1) L0\nerror(0.5) D0\ndetector D0",
+        disabled_checks=["gauge_detectors", "gauge_detectors"],
+    )
+    hpm = next(r for r in report.results if r.name == "high_probability_mechanisms")
+    assert hpm.status == "inconclusive"
+    assert hpm.message.count("deprecated alias 'gauge_detectors' ignored") == 1
+    assert "; ran " not in hpm.message
+    assert "selects high_probability_mechanisms" in hpm.message
+
+
+def test_legacy_time_span_function_says_its_default_axis_is_not_applied():
+    """The old function's round_axis=-1 is not silently dropped: the
+    merged check needs a declared axis, and the note says so."""
+    from emlint.checks import check_hook_errors
+
+    report = emlint.check(
+        "detector(0,0,0) D0\ndetector(1,0,2) D1\nerror(0.1) D0 D1",
+        checks={"hook_errors": check_hook_errors},
+    )
+    (res,) = report.results
+    assert res.status == "skipped"
+    assert "default round_axis=-1 is not applied" in res.message
+
+
+def test_override_at_or_above_effective_severity_is_not_a_downgrade():
+    """#309: a downgrade is judged against the effective severity."""
+    validate_severity_override("connectivity", "warning")  # base warning
+    with pytest.raises(ValueError, match="from warning to info"):
+        validate_severity_override("connectivity", "info")
+    with pytest.raises(ValueError, match="from error to warning"):
+        validate_severity_override(
+            "connectivity", "warning", effective_severity="error"
+        )
+
+
+def test_graphlike_decoder_is_a_declared_deprecated_alias():
+    from emlint.profiles import DEPRECATED_PROFILE_ALIASES
+
+    assert DEPRECATED_PROFILE_ALIASES == {"graphlike-decoder": "graphlike"}
+    assert set(DEPRECATED_PROFILE_ALIASES.values()) <= set(PROFILES)
+
+
+def test_library_check_forwards_single_decoding_graph():
+    """#309: the declared key reaches connectivity without a profile."""
+    dem = "error(0.1) D0 L0\nerror(0.1) D1\n"
+    report = emlint.check(
+        dem,
+        checks={"connectivity": ALL_CHECKS["connectivity"]},
+        context={"single_decoding_graph": True},
+    )
+    (res,) = report.results
+    assert res.severity == "error" and not res.passed

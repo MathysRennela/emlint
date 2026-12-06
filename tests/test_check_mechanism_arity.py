@@ -10,16 +10,14 @@ Property: every `^` component has at most `max_check_weight` raw detector target
 
 from __future__ import annotations
 
-import pytest
 from hypothesis import given
 import hypothesis.strategies as st
 
-import emlint
 import stim
 
 from emlint.checks import check_mechanism_arity
 from emlint.frontends import from_stim_dem
-from emlint.model import ErrorMechanism, ErrorModel
+from emlint.model import ErrorMechanism
 from helpers import _mech, _model, assert_failed
 
 # ---------------------------------------------------------------------------
@@ -138,3 +136,31 @@ def test_pass_iff_max_component_arity_le_threshold(detector_sets):
     result = check_mechanism_arity(model)
     expected_max = max((len(ds) for ds in detector_sets), default=0)
     assert result.passed == (expected_max <= 2)
+
+
+# ---------------------------------------------------------------------------
+# Repeat-aware tests
+# ---------------------------------------------------------------------------
+
+
+def test_repeat_graphlike_passes():
+    dem = stim.DetectorErrorModel("""
+        repeat 10 {
+            error(0.01) D0 D1
+            shift_detectors 1
+        }
+        """)
+    result = check_mechanism_arity(from_stim_dem(dem))
+    assert result.passed
+
+
+def test_repeat_hyperedge_fails_with_template_witness():
+    dem = stim.DetectorErrorModel("""
+        repeat 10 {
+            error(0.01) D0 D1 D2
+            shift_detectors 1
+        }
+        """)
+    result = assert_failed(check_mechanism_arity(from_stim_dem(dem)))
+    assert result.severity == "warning"
+    assert "D0 D1 D2" in result.counter_example

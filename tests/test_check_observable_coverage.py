@@ -11,11 +11,11 @@ Property: ∀ℓ ∈ O, ∃m ∈ mechanisms, ℓ ∈ obs(m)
 
 from __future__ import annotations
 
-import pytest
 from hypothesis import given
 import hypothesis.strategies as st
 
-from emlint.checks import _MAX_SHOWN, check_observable_coverage
+from emlint.checks import check_observable_coverage
+from emlint.checks._common import _MAX_SHOWN
 from emlint.model import ErrorModel, RepeatBlock
 from helpers import _mech, _model, assert_failed
 

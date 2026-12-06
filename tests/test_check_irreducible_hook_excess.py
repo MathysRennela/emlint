@@ -6,8 +6,10 @@ import stim
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from emlint.circuits.checks import check_irreducible_hook_excess
-from emlint.circuits import EXPERIMENTAL_CIRCUIT_CHECKS
+from emlint.circuits.faults import (
+    check_irreducible_hook_excess,
+)
+from emlint.circuits import CIRCUIT_CHECKS
 
 # ---------------------------------------------------------------------------
 # Passing cases
@@ -15,11 +17,8 @@ from emlint.circuits import EXPERIMENTAL_CIRCUIT_CHECKS
 
 
 def test_registered():
-    assert "irreducible_hook_excess" in EXPERIMENTAL_CIRCUIT_CHECKS
-    assert (
-        EXPERIMENTAL_CIRCUIT_CHECKS["irreducible_hook_excess"]
-        is check_irreducible_hook_excess
-    )
+    assert "irreducible_hook_excess" in CIRCUIT_CHECKS
+    assert CIRCUIT_CHECKS["irreducible_hook_excess"] is check_irreducible_hook_excess
 
 
 def test_passes_on_rotated_surface_code_d3_and_d5():
@@ -523,3 +522,71 @@ def test_relabelled_redundant_weight4_schedule_is_flagged(
     assert result.counter_example_data is not None
     assert result.counter_example_data["cycles_checked"] == 1
     assert result.counter_example_data["total_excess"] >= 1
+
+
+def test_huge_repeat_is_inconclusive_without_flattening():
+    # 10^8 iterations would exhaust memory if flattened; the instruction limit
+    # shared with the experimental circuit checks returns inconclusive first.
+    circuit = stim.Circuit(
+        "R 0 1\nREPEAT 100000000 {\n  CX 0 1\n  TICK\n}\nM 0 1\nDETECTOR rec[-1] rec[-2]"
+    )
+    result = check_irreducible_hook_excess(circuit)
+    assert result.status == "inconclusive"
+    assert result.passed is False
+    assert result.counter_example_data is not None
+    assert result.counter_example_data["instruction_limit"] == 1_000_000
+
+
+def test_fp003_encoder_network_mixed_axis_is_not_a_check_cycle():
+    # Regression (false positive): q4 is a data qubit of an encoder ->
+    # inverse-encoder network, acting as both CX control and CX target with
+    # repeated partners. It is not a bare check ancilla and must not warn.
+    c = stim.Circuit("""
+        R 0 1 2 3 4
+        CX 4 0 1 4 4 2 3 4
+        CX 3 4 4 2 1 4 4 0
+        M 0 1 2 3 4
+        """)
+    res = check_irreducible_hook_excess(c)
+    assert res.passed and res.status == "verdict"
+    assert res.hint is not None and "q4" in res.hint
+    assert "control axis changes" in res.hint
+
+
+def test_axis_tracked_through_single_qubit_cliffords():
+    # CX 0 4 keeps X on q4; after H, CX 4 1 keeps Z = H X H: the same axis in
+    # the cycle's frame. The duplicated gates must still warn.
+    c = stim.Circuit("R 4\nCX 0 4\nH 4\nCX 4 1\nH 4\nCX 2 4 3 4 0 4 1 4 0 4 2 4\nM 4")
+    res = check_irreducible_hook_excess(c)
+    assert not res.passed
+    assert res.counter_example_data["mixed_axis_cycles"] == 0
+
+
+def test_mixed_axis_hint_deduplicates_repeat_qubits_and_appears_on_failure():
+    c_rep = stim.Circuit("""
+        R 0 1 2 3
+        REPEAT 5 {
+            R 4
+            CX 4 0 1 4 4 2 3 4
+            CX 3 4 4 2 1 4 4 0
+            M 4
+        }
+        M 0 1 2 3
+        """)
+    res_pass = check_irreducible_hook_excess(c_rep)
+    assert res_pass.passed and res_pass.hint is not None
+    assert "5 weight->=4 cycle(s)" in res_pass.hint
+    assert res_pass.hint.count("q4") == 1
+
+    # Mixed-axis cycle on q4 + failing hook-excess cycle on q10: failing hint notes q4.
+    c_both = stim.Circuit("""
+        R 0 1 2 3 4 10
+        CX 4 0 1 4 4 2 3 4
+        CX 3 4 4 2 1 4 4 0
+        CX 0 10 1 10 2 10 3 10 0 10 1 10 0 10 2 10
+        M 0 1 2 3 4 10
+        """)
+    res_fail = check_irreducible_hook_excess(c_both)
+    assert not res_fail.passed and res_fail.hint is not None
+    assert res_fail.counter_example_data["mixed_axis_cycles"] == 1
+    assert "q4" in res_fail.hint and "control axis changes" in res_fail.hint

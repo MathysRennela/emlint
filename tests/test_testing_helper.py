@@ -1,4 +1,4 @@
-"""Tests for ``emlint.testing`` pytest helper and import isolation (#168)."""
+"""Tests for ``emlint.testing`` pytest helper and import isolation."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from helpers import _mech, _model
 
 PASSING_DEM = "detector D0\nerror(0.01) D0 L0\n"
 ERROR_DEM = "detector D0\nerror(0.01) L0\n"
-WARNING_DEM = "detector D0\nerror(0.01) D0 L0\nerror(0.02) D0 L0\n"
+WARNING_DEM = "detector D0\nerror(0.01) D0 L0\nerror(0.02) D0 D0 D0 L0\n"
 
 
 # ---------------------------------------------------------------------------
@@ -191,3 +191,29 @@ def test_core_import_does_not_require_pytest() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# Empty selections and vacuous reports (v0.2.7)
+# ---------------------------------------------------------------------------
+
+
+def test_assert_valid_rejects_empty_check_selection() -> None:
+    with pytest.raises(ValueError, match="no checks selected"):
+        assert_valid(PASSING_DEM, checks={})
+    with pytest.raises(ValueError, match="no checks selected"):
+        assert_valid(_model(_mech(0.01, [0], [0])), checks={})
+
+
+def test_assert_valid_fails_vacuous_report_by_default() -> None:
+    with pytest.raises(AssertionError, match="vacuous"):
+        assert_valid(stim.DetectorErrorModel("detector D0\n"))
+    with pytest.raises(AssertionError, match="vacuous"):
+        make_assert_valid_fixture()(stim.DetectorErrorModel(""))
+
+
+def test_assert_valid_allow_vacuous_restores_passing() -> None:
+    report = assert_valid(stim.DetectorErrorModel("detector D0\n"), allow_vacuous=True)
+    assert report.is_vacuous
+    bound = make_assert_valid_fixture(allow_vacuous=True)
+    assert bound(stim.DetectorErrorModel("")).is_vacuous

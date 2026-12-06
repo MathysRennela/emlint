@@ -91,6 +91,7 @@ def assert_valid(
     allow_inconclusive: bool = False,
     allow_severity_downgrade: bool = False,
     dem_options: Mapping[str, Any] | None = None,
+    allow_vacuous: bool = False,
 ) -> Report:
     """Lint *source* and raise ``AssertionError`` with a readable summary on failure.
 
@@ -101,7 +102,8 @@ def assert_valid(
         ``pathlib.Path``, or DEM string/path. When a ``stim.Circuit`` is
         passed, it is compiled via ``source.detector_error_model(**dem_options)``.
     checks, context, profile, allow_severity_downgrade:
-        Forwarded to :func:`emlint.check`.
+        Forwarded to :func:`emlint.check`. An empty *checks* mapping raises
+        ``ValueError`` (no checks selected): it never passes vacuously.
     allow_warnings:
         When ``False`` (default), warning-severity verdicts fail the assertion.
         When ``True``, only error-severity verdicts (and inconclusive results
@@ -114,6 +116,11 @@ def assert_valid(
         Optional keyword arguments forwarded to
         ``stim.Circuit.detector_error_model(**dem_options)`` when *source* is
         a ``stim.Circuit``.
+    allow_vacuous:
+        When ``False`` (default), a vacuous report (``Report.is_vacuous``: the
+        DEM has no error mechanisms, so the mechanism-level checks audited
+        nothing) fails the assertion. Pass ``True`` to accept an empty noise
+        model deliberately.
     """
     if isinstance(source, stim.Circuit):
         options = dict(dem_options or {})
@@ -167,6 +174,14 @@ def assert_valid(
         raise AssertionError(
             _format_failure_summary(report, failing=failing, profile=profile)
         )
+    if report.is_vacuous and not allow_vacuous:
+        raise AssertionError(
+            "emlint.testing.assert_valid failed: vacuous report: the DEM has no "
+            "error mechanisms, so the mechanism-level checks audited nothing "
+            f"({report.num_detectors} detector(s), {report.num_observables} "
+            "observable(s)). Pass allow_vacuous=True to accept an empty noise "
+            "model deliberately."
+        )
     return report
 
 
@@ -179,6 +194,7 @@ def make_assert_valid_fixture(
     allow_inconclusive: bool = False,
     allow_severity_downgrade: bool = False,
     dem_options: Mapping[str, Any] | None = None,
+    allow_vacuous: bool = False,
 ) -> Callable[[LintSource], Report]:
     """Return a pre-configured ``assert_valid`` callable for use in pytest fixtures.
 
@@ -207,6 +223,7 @@ def make_assert_valid_fixture(
                 "allow_severity_downgrade", allow_severity_downgrade
             ),
             dem_options=merged_dem_options or None,
+            allow_vacuous=overrides.pop("allow_vacuous", allow_vacuous),
             **overrides,
         )
 

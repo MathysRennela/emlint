@@ -7,13 +7,12 @@ by the separate warning-only check high_probability_mechanisms.
 
 from __future__ import annotations
 
-import math
-
 import pytest
-from hypothesis import given, assume
+from hypothesis import given, settings, assume
 import hypothesis.strategies as st
 
-from emlint.checks import _MAX_SHOWN, _prob_label, check_probability_bounds
+from emlint.checks import check_probability_bounds
+from emlint.checks._common import _MAX_SHOWN
 from emlint.model import ErrorModel
 from helpers import _mech, _model, assert_failed
 
@@ -81,9 +80,23 @@ def test_p_just_above_half_passes():
     assert result.passed
 
 
-def test_p_one_passes():
-    result = check_probability_bounds(_model(_mech(1.0)))
-    assert result.passed
+def test_p_one_is_a_warning_sub_finding():
+    # p = 1 is a deterministic flip, flagged as a
+    # warning; it used to pass.
+    result = assert_failed(check_probability_bounds(_model(_mech(1.0))))
+    assert result.severity == "warning"
+    assert "p = 1" in result.message
+    assert result.counter_example_data["deterministic_instance_count"] == 1
+
+
+def test_p_one_next_to_p_zero_stays_error_and_lists_both():
+    result = assert_failed(
+        check_probability_bounds(_model(_mech(1.0), _mech(0.0, frozenset({1}))))
+    )
+    assert result.severity == "error"
+    assert "p = 1" in result.message
+    assert result.counter_example_data["instance_count"] == 1
+    assert result.counter_example_data["deterministic_instance_count"] == 1
 
 
 def test_p_negative_fails():
@@ -91,9 +104,29 @@ def test_p_negative_fails():
     assert not result.passed
 
 
-def test_p_high_fails():
-    result = check_probability_bounds(_model(_mech(-0.1)))
-    assert not result.passed
+@pytest.mark.parametrize("p", [1.0 + 2**-52, 1.5, 7.0, 1e300])
+def test_finite_p_above_one_fails_at_error(p):
+    """A finite p > 1 is unphysical, an error (it used to pass)."""
+    result = assert_failed(check_probability_bounds(_model(_mech(p))))
+    assert result.name == "probability_bounds"
+    assert result.severity == "error"
+    assert f"error({p})" in result.counter_example
+    assert "probability above 1" in result.counter_example
+    assert "p > 1" in result.message
+
+
+def test_p_one_next_to_p_zero_names_the_p_one_mechanism():
+    """The p = 1 witness stays in the counter-example text; its data key
+    is deterministic_mechanisms, not mechanisms."""
+    result = assert_failed(
+        check_probability_bounds(
+            _model(_mech(1.0, frozenset({0})), _mech(0.0, frozenset({1})))
+        )
+    )
+    assert "error(1.0) D0 — deterministic flip" in result.counter_example
+    assert "error(0.0) D1" in result.counter_example
+    assert result.counter_example_data["mechanisms"] == ["error(0.0) D1"]
+    assert result.counter_example_data["deterministic_mechanisms"] == ["error(1.0) D0"]
 
 
 def test_p_nan_fails():
@@ -208,6 +241,25 @@ def test_mixed_valid_and_invalid_counts_only_violations():
     assert "Found 2 error mechanism instance(s)" in result.message
 
 
+@pytest.mark.parametrize(
+    "p, hint",
+    [
+        (0.0, "zero probability"),
+        (-0.1, "negative probability"),
+        (float("nan"), "NaN probability"),
+        (float("inf"), "infinite probability"),
+        (float("-inf"), "infinite probability"),
+        (2.0, "probability above 1"),
+    ],
+)
+def test_failing_triple_names_the_mechanism(p, hint):
+    """Every failing case asserts name, severity and the witness."""
+    r = assert_failed(check_probability_bounds(_model(_mech(p, frozenset({3})))))
+    assert r.name == "probability_bounds"
+    assert r.severity == "error"
+    assert "D3" in r.counter_example and hint in r.counter_example
+
+
 # ---------------------------------------------------------------------------
 # Hypothesis: property-based tests
 # ---------------------------------------------------------------------------
@@ -226,14 +278,23 @@ def test_p_at_most_zero_always_fails(p):
     assert not result.passed
 
 
+@settings(deadline=None)
+@given(st.floats(min_value=1.0, exclude_min=True, allow_nan=False))
+def test_any_p_above_one_fails_at_error(p):
+    """The verdict is monotone in p; above 1 is always an error."""
+    result = assert_failed(check_probability_bounds(_model(_mech(p))))
+    assert result.severity == "error"
+
+
+@settings(deadline=None)
 @given(
     st.floats(
         min_value=0.5 + 1e-10, max_value=1.0, allow_nan=False, allow_infinity=False
     )
 )
-def test_p_above_half_passes_probability_bounds(p):
-    """After the split, p > 0.5 passes probability_bounds."""
-    assume(p > 0.5)
+def test_p_strictly_between_half_and_one_passes(p):
+    """After the split, 0.5 < p < 1 passes probability_bounds (p = 1 warns)."""
+    assume(0.5 < p < 1.0)
     result = check_probability_bounds(_model(_mech(p)))
     assert result.passed
 
@@ -407,3 +468,19 @@ def test_probability_bounds_tiny_positive_subnormal():
     """The smallest positive subnormal float is > 0 and must pass."""
     result = check_probability_bounds(_model(_mech(5e-324)))
     assert result.passed
+
+
+def test_p_one_inside_a_repeat_reports_instances():
+    """REPEAT coverage for the p = 1 sub-finding."""
+    import stim
+
+    from emlint.frontends import from_stim_dem
+
+    model = from_stim_dem(
+        stim.DetectorErrorModel("repeat 3 {\n error(1) D0\n shift_detectors 1\n}")
+    )
+    r = assert_failed(check_probability_bounds(model))
+    assert r.severity == "warning"
+    assert "error(1.0) D0 — deterministic flip" in r.counter_example
+    assert r.counter_example_data["deterministic_instance_count"] == 3
+    assert r.counter_example_data["deterministic_mechanisms"] == ["error(1.0) D0"]

@@ -1,3 +1,5 @@
+"""Convert a ``stim.DetectorErrorModel`` into an ``ErrorModel``."""
+
 from __future__ import annotations
 
 from collections import Counter

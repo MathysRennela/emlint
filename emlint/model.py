@@ -1,3 +1,11 @@
+"""The ``ErrorModel`` representation of a detector error model.
+
+``ErrorModel`` holds detectors, observables and error mechanisms
+(``ErrorMechanism``), with ``REPEAT`` blocks kept symbolic as ``RepeatBlock``
+until a check asks for the flattened mechanisms. The ``validate_*`` helpers
+check the identifiers and metadata a frontend or caller supplies.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Iterator, Mapping
@@ -129,18 +137,30 @@ class ErrorMechanism:
         """
         if offset == 0:
             return self
+        # Hot path: called once per flattened mechanism. List comprehensions
+        # and skipping empty fields are measurably faster than generators here.
+        hints = self.decomposition_hints
+        repeated = self.repeated_targets
         return ErrorMechanism(
-            probability=self.probability,
-            detectors=frozenset(d + offset for d in self.detectors),
-            observables=self.observables,
-            decomposition_hints=tuple(
-                (frozenset(d + offset for d in cdets), cobs)
-                for cdets, cobs in self.decomposition_hints
+            self.probability,
+            frozenset([d + offset for d in self.detectors]),
+            self.observables,
+            (
+                tuple(
+                    [
+                        (frozenset([d + offset for d in cdets]), cobs)
+                        for cdets, cobs in hints
+                    ]
+                )
+                if hints
+                else ()
             ),
-            repeated_targets=tuple(
-                _shift_target_label(label, offset) for label in self.repeated_targets
+            (
+                tuple([_shift_target_label(label, offset) for label in repeated])
+                if repeated
+                else ()
             ),
-            component_detector_target_counts=self.component_detector_target_counts,
+            self.component_detector_target_counts,
         )
 
 
@@ -173,6 +193,19 @@ class RepeatBlock:
     count: int
     detector_offset_per_iteration: int = 0
     absolute_start_offset: int = 0
+
+
+# Accepted ``fault_provenance`` declarations, in documentation order. Shared
+# by ``ErrorModel`` validation and the context schema, so an invalid value is
+# rejected as invalid configuration before any input is read.
+FAULT_PROVENANCE_VALUES: tuple[str, ...] = (
+    "elementary",
+    "undecomposed",
+    "graphlike",
+    "decomposed",
+    "transformed",
+    "unknown",
+)
 
 
 @dataclass
@@ -234,14 +267,7 @@ class ErrorModel:
         if self.fault_provenance is not None:
             if not isinstance(self.fault_provenance, str):
                 raise TypeError("fault_provenance must be a string or None")
-            if self.fault_provenance not in {
-                "elementary",
-                "undecomposed",
-                "graphlike",
-                "decomposed",
-                "transformed",
-                "unknown",
-            }:
+            if self.fault_provenance not in FAULT_PROVENANCE_VALUES:
                 raise ValueError(
                     "fault_provenance must be one of elementary, undecomposed, "
                     "graphlike, decomposed, transformed, unknown, or None"

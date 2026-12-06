@@ -20,18 +20,17 @@ from emlint.report import Report
 from emlint.checks import (
     check_aggregate_noise_load,
     check_connectivity,
+    check_distance,
     check_gauge_detectors,
     check_high_probability_mechanisms,
     check_hook_errors,
+    check_detector_redundancy,
     check_linear_independence,
+    check_observable_independence,
     check_mechanism_arity,
     check_temporal_span,
 )
 
-try:
-    from experimental.checks import check_decomposed_hyperedge_consistency
-except ImportError:  # pragma: no cover - experimental package is dev-only
-    check_decomposed_hyperedge_consistency = None
 from emlint.frontends import from_stim_dem
 
 # ---------------------------------------------------------------------------
@@ -257,7 +256,9 @@ def test_invalid_source_type_raises_type_error():
 # which warning-severity checks (not error-severity) fire. The allowed set below
 # documents *expected* warnings so that any new unexpected warning breaks CI.
 #
-# Observed warning profile (confirmed as of v0.1, using stim >= 1.14):
+# Observed warning profile (confirmed as of v0.1, using stim >= 1.14). Since
+# the 2026-11-29 check-value review the `duplicates` collisions listed below are
+# reported at info (`_EXPECTED_INFO`), not as warnings:
 #
 #  decompose=False:
 #  - surface_code:rotated_memory_z  d=3,5   → (none)
@@ -295,15 +296,34 @@ def test_invalid_source_type_raises_type_error():
 _EXPECTED_WARNINGS: dict[tuple[str, int, bool], set[str]] = {
     ("surface_code:rotated_memory_z", 3, False): set(),
     ("surface_code:rotated_memory_z", 5, False): set(),
+    ("surface_code:rotated_memory_z", 7, False): set(),
+    ("surface_code:rotated_memory_z", 3, True): set(),
+    ("surface_code:rotated_memory_z", 5, True): set(),
+    ("surface_code:rotated_memory_z", 7, True): set(),
+    ("surface_code:rotated_memory_x", 3, False): set(),
+    ("surface_code:rotated_memory_x", 3, True): set(),
+    ("surface_code:unrotated_memory_x", 3, False): set(),
+    ("surface_code:unrotated_memory_x", 3, True): set(),
+    ("surface_code:unrotated_memory_z", 3, False): set(),
+    ("surface_code:unrotated_memory_z", 3, True): set(),
+    ("repetition_code:memory", 3, False): set(),
+    ("repetition_code:memory", 5, False): set(),
+    ("repetition_code:memory", 7, False): set(),
+    ("repetition_code:memory", 3, True): set(),
+    ("repetition_code:memory", 5, True): set(),
+    ("repetition_code:memory", 7, True): set(),
+    ("color_code:memory_xyz", 3, False): {"correctability"},
+    ("color_code:memory_xyz", 3, True): {"correctability"},
+}
+# Cross-mechanism signature collisions alone are reported at info since the
+# 2026-11-29 check-value review (batch 1 Q1): they no longer count as warnings.
+_EXPECTED_INFO: dict[tuple[str, int, bool], set[str]] = {
     ("surface_code:rotated_memory_z", 7, False): {"duplicates"},
     ("surface_code:rotated_memory_z", 3, True): {"duplicates"},
     ("surface_code:rotated_memory_z", 5, True): {"duplicates"},
     ("surface_code:rotated_memory_z", 7, True): {"duplicates"},
-    ("surface_code:rotated_memory_x", 3, False): set(),
     ("surface_code:rotated_memory_x", 3, True): {"duplicates"},
-    ("surface_code:unrotated_memory_x", 3, False): set(),
     ("surface_code:unrotated_memory_x", 3, True): {"duplicates"},
-    ("surface_code:unrotated_memory_z", 3, False): set(),
     ("surface_code:unrotated_memory_z", 3, True): {"duplicates"},
     ("repetition_code:memory", 3, False): {"duplicates"},
     ("repetition_code:memory", 5, False): {"duplicates"},
@@ -311,11 +331,7 @@ _EXPECTED_WARNINGS: dict[tuple[str, int, bool], set[str]] = {
     ("repetition_code:memory", 3, True): {"duplicates"},
     ("repetition_code:memory", 5, True): {"duplicates"},
     ("repetition_code:memory", 7, True): {"duplicates"},
-    ("color_code:memory_xyz", 3, False): {"correctability"},
-    ("color_code:memory_xyz", 3, True): {
-        "duplicates",
-        "correctability",
-    },
+    ("color_code:memory_xyz", 3, True): {"duplicates"},
 }
 
 # Known error-severity violations. Correctability is warning-level because
@@ -391,6 +407,17 @@ def test_false_positive_audit(task, distance, rounds, decompose):
         f"got {actual_warnings}, expected {expected_warnings}. "
         f"Update _EXPECTED_WARNINGS if the change is intentional."
     )
+    actual_info = {
+        r.name
+        for r in report.results
+        if r.status == "verdict" and not r.passed and r.severity == "info"
+    }
+    expected_info = _EXPECTED_INFO.get((task, distance, decompose), set())
+    assert actual_info == expected_info, (
+        f"[{task} d={distance} decompose={decompose}] info mismatch — "
+        f"got {actual_info}, expected {expected_info}. "
+        f"Update _EXPECTED_INFO if the change is intentional."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -460,24 +487,6 @@ def test_correctability_passes_on_decomposed_surface_code():
     report = emlint.check(dem)
     correctability = next(r for r in report.results if r.name == "correctability")
     assert correctability.passed
-
-
-@pytest.mark.skipif(
-    check_decomposed_hyperedge_consistency is None,
-    reason="experimental package is unavailable in this installation",
-)
-@pytest.mark.parametrize("distance", [3, 5])
-def test_decomposed_hyperedge_consistency_on_stim_decomposed_dem(distance: int):
-    """A real Stim-generated decomposed DEM (surface code, d=3/5) must satisfy
-    the structural consistency check: every ^-separated mechanism's merged
-    detector/observable sets must equal the parity/XOR of its components."""
-    dem = _make_dem(
-        "surface_code:rotated_memory_z", distance=distance, rounds=3, decompose=True
-    )
-    model = from_stim_dem(dem)
-    result = check_decomposed_hyperedge_consistency(model)
-    assert result.passed
-    assert result.severity == "warning"
 
 
 @pytest.mark.parametrize("distance", [3, 5])
@@ -614,3 +623,60 @@ def test_duplicated_observable_flagged_by_linear_independence_on_stim_surface_co
     assert result.severity == "warning"
     assert result.counter_example is not None
     assert "L1 = L0" in result.counter_example
+
+
+@pytest.mark.parametrize("distance", [3, 5])
+def test_split_linear_independence_on_stim_surface_code(distance: int):
+    """D-2 split (batch 21 Q1) on real Stim DEMs, d = 3 and 5.
+
+    The clean DEM passes observable_independence; duplicating L0 into L1 (the
+    tqec#441 pattern) fails it. detector_redundancy skips without a declared
+    expectation and checks one when declared.
+    """
+    clean = str(_flat_surface_dem(distance))
+    model = from_stim_dem(stim.DetectorErrorModel(clean))
+    assert check_observable_independence(model).passed
+    dup = from_stim_dem(stim.DetectorErrorModel(clean.replace(" L0", " L0 L1")))
+    bad = check_observable_independence(dup)
+    assert not bad.passed and bad.status == "verdict"
+    assert bad.counter_example is not None and "L1 = L0" in bad.counter_example
+    assert check_detector_redundancy(model).status == "skipped"
+    declared = check_detector_redundancy(model, expected_redundancy=0)
+    assert declared.status == "verdict"
+
+
+@pytest.mark.parametrize("distance", [3, 5])
+def test_distance_on_stim_surface_code(distance: int):
+    """distance (production since batch 17 Q2) on real Stim DEMs, d = 3 and 5.
+
+    At the code distance it never passes (refutation only, inconclusive). One
+    above it, d = 3 is refuted with a re-validated witness of weight 3; d = 5
+    stays inconclusive, the documented recall limit (decomposed Stim DEMs are
+    hypergraphs to the frontend and the bounded search stops at weight 4).
+    Through the dispatcher the declared ``expected_distance`` is the target.
+    """
+    dem = _make_dem(
+        "surface_code:rotated_memory_z",
+        distance=distance,
+        rounds=distance,
+        decompose=True,
+    )
+    model = from_stim_dem(dem)
+    at = check_distance(model, distance)
+    assert not at.passed and at.status == "inconclusive"
+    above = check_distance(model, distance + 1)
+    assert not above.passed
+    if distance <= 4:
+        assert above.status == "verdict" and above.severity == "error"
+        assert above.counter_example_data is not None
+        assert above.counter_example_data["distance"] == distance
+        assert above.counter_example_data["witness_revalidated"] is True
+    else:
+        assert above.status == "inconclusive"
+    report = emlint.check(
+        dem,
+        checks={"distance": check_distance},
+        context={"expected_distance": distance},
+    )
+    (result,) = report.results
+    assert result.status == "inconclusive" and not result.passed

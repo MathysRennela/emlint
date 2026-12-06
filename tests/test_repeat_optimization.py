@@ -19,8 +19,10 @@ from emlint.checks import (
     check_observable_coverage,
     check_probability_bounds,
     check_sensitivity,
+)
+from emlint.checks._common import _format_mech
+from emlint.checks._repeat import (
     _cross_scope_reduction,
-    _format_mech,
     _iter_repeat_templates,
     _iter_scope_mechanisms,
     _reduce_cross_scope_mechanisms,
@@ -598,6 +600,7 @@ def test_nested_repeat_created_correctability_conflict_has_paths() -> None:
     )
     result = assert_failed(check_correctability(model))
     assert set(result.counter_example_data) == {
+        "cause",
         "conflicts",
         "total_conflicts",
         "mixed_conflict_count",
@@ -952,7 +955,7 @@ def test_xor_fold_two_entries_exact_value():
 def test_template_multiplicity_is_product_of_all_axes():
     """Multiplicity is the product of every enclosing repeat count — not just
     one axis's count (kills total *= count → total = count)."""
-    from emlint.checks import _RepeatTemplate
+    from emlint.checks._repeat import _RepeatTemplate
 
     mech = _mech(0.1, detectors=frozenset({0}))
     single = _RepeatTemplate(mech, 0, ((3, 1),))

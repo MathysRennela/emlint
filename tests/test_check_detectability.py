@@ -12,11 +12,9 @@ import pytest
 from hypothesis import given
 import hypothesis.strategies as st
 
-from emlint.checks import (
-    _MAX_SHOWN,
-    _iter_repeat_templates,
-    check_detectability,
-)
+from emlint.checks import check_detectability
+from emlint.checks._common import _MAX_SHOWN
+from emlint.checks._repeat import _iter_repeat_templates
 from emlint.model import ErrorModel
 from helpers import _mech, _model, assert_failed
 
@@ -88,6 +86,50 @@ def test_counter_example_multiple_observables_sorted():
     assert ce is not None
     assert "L1" in ce and "L3" in ce
     assert ce.index("L1") < ce.index("L3")
+
+
+@pytest.mark.parametrize("claim", [True, "true", " true ", "TRUE"])
+def test_parsed_complete_syndrome_claim_reenables_detectability(claim):
+    """A claim the context schema accepts as true re-enables the check
+    under an unsupported role, whatever its spelling; the bug is not skipped."""
+    import emlint
+
+    report = emlint.check(
+        "error(0.01) L0",
+        checks={"detectability": emlint.ALL_CHECKS["detectability"]},
+        context={"circuit_role": "state_preparation", "complete_syndrome": claim},
+    )
+    (result,) = report.results
+    r = assert_failed(result)
+    assert r.status == "verdict"
+    assert r.severity == "error"
+    assert "L0" in r.counter_example
+
+
+def test_cli_context_value_is_stripped():
+    from emlint.profiles import parse_context_value
+
+    assert parse_context_value(" true ") is True
+    assert parse_context_value(" False") is False
+    assert parse_context_value(" state_preparation ") == "state_preparation"
+
+
+def test_role_key_set_to_none_counts_as_undeclared():
+    """{"circuit_role": None} behaves as ContextSchema(circuit_role=None):
+    no role is declared, so the check runs and fails at error."""
+    import emlint
+    from emlint.context import ContextSchema
+
+    fn = {"detectability": emlint.ALL_CHECKS["detectability"]}
+    via_dict = emlint.check("error(0.01) L0", checks=fn, context={"circuit_role": None})
+    via_schema = emlint.check(
+        "error(0.01) L0", checks=fn, context=ContextSchema(circuit_role=None)
+    )
+    for report in (via_dict, via_schema):
+        (result,) = report.results
+        r = assert_failed(result)
+        assert (r.status, r.severity) == ("verdict", "error")
+        assert "L0" in r.counter_example
 
 
 # ---------------------------------------------------------------------------

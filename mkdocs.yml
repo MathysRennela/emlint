@@ -45,6 +45,9 @@ nav:
   - Guides:
       - Debugging: debugging.md
       - Agent integration: agent-integration.md
+      - MCP server: mcp.md
   - Reference:
+      - Context schema: context-schema.md
       - Formal grounding: formal-grounding.md
       - Limitations: limitations.md
+      - Stability: stability.md

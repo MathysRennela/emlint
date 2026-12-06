@@ -45,8 +45,10 @@ def main() -> None:
 
     # --- Example 2: Dead detector (Sensitivity violation) ---
     # Add an extra detector declaration that no error mechanism references.
-    # We do this by parsing the DEM, finding the max detector index, and appending
-    # a detector instruction with the next index.
+    # We do this by finding the max detector index and appending a detector
+    # instruction with the next index. The DEM is flattened first: in the
+    # unflattened text, detector indices after a REPEAT block are relative to
+    # the accumulated shift, so an appended index would land far past the end.
     max_det = max(
         t.val
         for instr in dem_good.flattened()
@@ -55,7 +57,7 @@ def main() -> None:
         if isinstance(t, stim.DemTarget) and t.is_relative_detector_id()
     )
     ghost_det = max_det + 1
-    dem_text = str(dem_good) + f"\ndetector(0, 0, 999) D{ghost_det}\n"
+    dem_text = str(dem_good.flattened()) + f"\ndetector(0, 0, 999) D{ghost_det}\n"
     save(
         "surface_code_d5_dead_detector.dem",
         stim.DetectorErrorModel(dem_text),

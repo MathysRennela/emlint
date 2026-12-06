@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "emlint"
-version = "0.2.6"
+version = "0.2.7"
 description = "A static analysis tool for quantum error correction"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -41,9 +41,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest", "hypothesis", "black", "pytest-cov"]
-dev = ["pytest", "hypothesis", "black", "pytest-cov", "mutmut", "mkdocs-material"]
-typecheck = ["ty==0.0.107"]
+test = ["pytest", "pytest-xdist", "hypothesis", "black", "pytest-cov", "pyyaml", "deltakit-stim==0.2.7; python_version >= '3.11'", "clifft==0.14.0; python_version >= '3.12'"]
+dev = ["pytest", "hypothesis", "black", "pytest-cov", "mutmut", "mkdocs-material", "deltakit-stim==0.2.7; python_version >= '3.11'"]
+typecheck = ["ty==1.0.0"]
 # qldpc powers the optional BP/OSD campaign in benchmarks/metrics_impact_followup.py (--qldpc-shots).
 benchmark = ["pytest", "hypothesis", "qldpc"]
 demo = ["jupytext", "nbmake", "ipykernel"]
@@ -66,20 +66,30 @@ line-length = 88
 target-version = ["py310"]
 
 [tool.coverage.run]
-# `tests/*` does not ship. `experimental/` also does not ship (the public
-# release copies only `emlint/`, `tests/`, and `docs/`), but it stays
-# *measured* here on purpose: omitting it hid real coverage gaps in the
+# Test files are not measured. `experimental/` does not ship (the public
+# release copies `emlint/`, `tests/`, `examples/`, `docs/` and a few top-level
+# files; see release.sh), but it stays *measured* here on purpose: omitting it hid real coverage gaps in the
 # experimental tier (e.g. the v0.2.6 distance MITM backend had an untested
 # large-DEM search path). Shipped-package coverage scope is enforced by the
 # `ignore` list in codecov.yml, not by dropping the files from measurement.
 omit = ["tests/*"]
+# Many end-to-end tests run `python -m emlint.cli` or `python -m
+# emlint.agent.mcp` as a subprocess, exactly as a user or an MCP client would.
+# Without this, coverage records none of the lines those processes execute.
+patch = ["subprocess"]
+
+[tool.coverage.report]
+# Floor for `emlint/` as CI measures it (`--cov=emlint`, `-m "not slow"`);
+# measured at 98% when it was set. `pytest --cov` fails below it.
+fail_under = 95
 
 [project.scripts]
 emlint = "emlint.cli:main"
+emlint-mcp = "emlint.agent.mcp:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["emlint*"]
 
 [tool.setuptools.package-data]
-emlint = ["py.typed"]
+emlint = ["py.typed", "agent/SKILL.md"]

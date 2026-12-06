@@ -16,15 +16,15 @@ from __future__ import annotations
 import math
 
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 import hypothesis.strategies as st
 
 from emlint.checks import (
-    _MAX_SHOWN,
     ALL_CHECKS,
     apply_duplicates_dem_assembly,
     check_duplicates,
 )
+from emlint.checks._common import _MAX_SHOWN
 from emlint.model import ErrorMechanism, ErrorModel, RepeatBlock
 from emlint.report import PropertyResult
 from helpers import _mech, _model, assert_failed
@@ -162,29 +162,49 @@ def test_xor_fold_three_entries_reported():
 # ---------------------------------------------------------------------------
 
 
-def test_structural_duplicates_only_remain_warning():
-    """Duplicate signatures are always warning severity — valid Stim output
-    legitimately produces coincident merged signatures."""
+def test_structural_duplicates_only_are_info():
+    """A cross-mechanism signature collision alone is info (exit-neutral):
+    valid Stim output legitimately produces coincident merged signatures."""
     m0 = _mech(0.1, detectors=frozenset({0}), observables=frozenset())
     m1 = _mech(0.1, detectors=frozenset({0}), observables=frozenset())
     result = check_duplicates(_model(m0, m1))
     assert not result.passed
-    assert result.severity == "warning"
+    assert result.severity == "info"
+    assert "info severity" in result.message
 
 
-def test_fused_probability_above_half_stays_warning():
+def test_fused_probability_above_half_stays_info():
     """Even when a duplicate group's XOR-fused probability exceeds 0.5
-    (requires a contributing p > 0.5: 0.9 ⊕ 0.45 = 0.54), the finding stays a
-    warning — probability_bounds already flags the anomalous entry."""
+    (requires a contributing p > 0.5: 0.9 ⊕ 0.45 = 0.54), the collision stays
+    info — probability_bounds already flags the anomalous entry."""
     m0 = _mech(0.9, detectors=frozenset({0}), observables=frozenset())
     m1 = _mech(0.45, detectors=frozenset({0}), observables=frozenset())
     result = assert_failed(check_duplicates(_model(m0, m1)))
+    assert result.severity == "info"
+
+
+def test_repeated_target_with_collision_is_warning_and_keeps_both():
+    """A repeated target inside one mechanism keeps the result at warning; the
+    cross-mechanism collision found in the same run stays in the data."""
+    import stim
+    from emlint.frontends import from_stim_dem
+
+    model = from_stim_dem(
+        stim.DetectorErrorModel("error(0.1) D0 D0 D1\nerror(0.1) D2\nerror(0.2) D2")
+    )
+    result = assert_failed(check_duplicates(model))
     assert result.severity == "warning"
+    assert "error(0.1) repeats D0" in result.counter_example
+    assert "signature D2" in result.counter_example
+    assert result.counter_example_data["repeated_target_mechanisms"] == [
+        "error(0.1) repeats D0"
+    ]
+    assert result.counter_example_data["signature_count"] == 1
 
 
 def test_decomposed_mechanisms_duplicate_at_merged_granularity():
     """Two ^-decomposed mechanisms with identical merged signatures are
-    reported as duplicates at merged-signature granularity (warning).
+    reported as duplicates at merged-signature granularity (info).
 
     error(0.001) D0 D2   (undecomposed)
     error(0.001) D2 ^ D0 (components {D2}, {D0})
@@ -201,7 +221,7 @@ def test_decomposed_mechanisms_duplicate_at_merged_granularity():
     model = from_stim_dem(dem)
     result = assert_failed(check_duplicates(model))
     assert not result.passed
-    assert result.severity == "warning"
+    assert result.severity == "info"
     # Provenance: every contributing mechanism appears in the structured data.
     assert len(result.counter_example_data["mechanisms"]) == 2
 
@@ -444,6 +464,50 @@ def test_counter_example_data_groups_complete_when_counter_example_truncated():
         mechs.append(_mech(0.2, detectors=frozenset({i})))
     result = assert_failed(check_duplicates(_model(*mechs)))
     assert len(result.counter_example_data["groups"]) == n
+
+
+def test_repeated_target_inside_a_repeat_counts_every_iteration():
+    """A repeated target inside REPEAT 5 is five instances, reported at
+    its absolute first-iteration location."""
+    import stim
+
+    from emlint.frontends import from_stim_dem
+
+    model = from_stim_dem(
+        stim.DetectorErrorModel(
+            "detector D9\nrepeat 5 {\n error(0.1) D0 D0 D1\n shift_detectors 2\n}"
+        )
+    )
+    r = assert_failed(check_duplicates(model))
+    assert r.severity == "warning"
+    assert r.counter_example_data["mechanism_count"] == 5
+    assert "error(0.1) repeats D0" in r.counter_example
+    assert "Found 5 mechanism instance(s) across 1 location(s)" in r.message
+
+
+def test_collision_next_to_a_long_strided_repeat_does_not_flatten(monkeypatch):
+    """The decomposition map reads repeat templates; a 200,000-iteration
+    nonzero-stride repeat is not expanded after the symbolic reduction."""
+    import stim
+
+    from emlint.frontends import from_stim_dem
+
+    model = from_stim_dem(
+        stim.DetectorErrorModel(
+            "error(0.1) D0\nerror(0.2) D0\n"
+            "repeat 200000 {\n error(0.01) D1 D2\n shift_detectors 1\n}"
+        )
+    )
+
+    def no_flatten(self):
+        raise AssertionError("flattened")
+
+    from emlint.checks import _repeat as checks_module
+
+    monkeypatch.setattr(checks_module, "_repeat_local_mechanisms", no_flatten)
+    r = assert_failed(check_duplicates(model))
+    assert r.severity == "info"
+    assert "D0" in r.counter_example
 
 
 # ---------------------------------------------------------------------------
@@ -728,6 +792,30 @@ def test_dem_assembly_monolithic_message_hint_consistent():
     assert c.hint == d.hint
 
 
+@pytest.mark.parametrize("assembly", ["monolithic", "concatenated"])
+def test_dem_assembly_keeps_the_repeated_target_clause(assembly):
+    """On a mixed DEM (repeated target + signature collision) the
+    dem_assembly rewrite keeps the repeated-target warning in the message and
+    never calls the warning-severity finding informational as a whole."""
+    import emlint
+
+    dem = "error(0.1) D0 D0 D1\nerror(0.1) D2\nerror(0.2) D2"
+    report = emlint.check(
+        dem,
+        checks={"duplicates": ALL_CHECKS["duplicates"]},
+        context={"dem_assembly": assembly},
+    )
+    (result,) = report.results
+    r = assert_failed(result)
+    assert r.severity == "warning"
+    assert "error(0.1) repeats D0" in r.counter_example
+    assert "1 mechanism(s) repeat a target" in r.message
+    if assembly == "monolithic":
+        assert r.hint is not None
+        assert "treat the signature collision as informational" in r.hint
+        assert "repeated-target mechanisms are not covered" in r.hint
+
+
 # ---------------------------------------------------------------------------
 # Truncation boundaries (off-by-one mutants survive)
 # ---------------------------------------------------------------------------
@@ -1006,10 +1094,57 @@ def test_zero_stride_repeat_matches_flattened_and_truncates_prob_list() -> None:
     )
     r_rep = assert_failed(check_duplicates(rep))
     r_flat = assert_failed(check_duplicates(flat))
-    assert r_rep.severity == "warning"
+    assert r_rep.severity == "info"
     assert r_rep.counter_example_data["signature_count"] == 1
     assert len(r_rep.counter_example_data["mechanisms"]) == 25
     assert r_rep.counter_example_data["groups"][0]["p_fused"] == pytest.approx(
         r_flat.counter_example_data["groups"][0]["p_fused"], rel=1e-12
     )
     assert f"(+{25 - _MAX_SHOWN} more)" in r_rep.counter_example
+
+
+@settings(deadline=None)
+@given(
+    body=st.lists(
+        st.tuples(
+            st.frozensets(st.integers(0, 3)),
+            st.frozensets(st.integers(0, 1)),
+            st.booleans(),
+        ),
+        min_size=1,
+        max_size=4,
+    ),
+    count=st.integers(1, 4),
+    stride=st.integers(0, 3),
+    nested=st.integers(1, 3),
+)
+def test_decomposition_map_matches_the_flattened_traversal(body, count, stride, nested):
+    """The template-solved decomposition map equals the exact flattened
+    one on every requested signature, nested repeats included."""
+    from emlint.checks._repeat import (
+        _consumer_signature,
+        _decompositions_per_signature,
+    )
+
+    mechs = []
+    for dets, obs, split in body:
+        hints = ()
+        if split and len(dets) >= 2:
+            first = frozenset({min(dets)})
+            hints = ((first, obs), (dets - first, frozenset()))
+        mechs.append(ErrorMechanism(0.1, dets, obs, decomposition_hints=hints))
+    inner = RepeatBlock(tuple(mechs), count, stride)
+    model = ErrorModel(
+        detectors=set(range(40)),
+        observables={0, 1},
+        error_mechanisms=[RepeatBlock((inner,), nested, stride * count), *mechs],
+    )
+    flat = ErrorModel(
+        detectors=set(model.detectors),
+        observables=set(model.observables),
+        error_mechanisms=list(model.flattened()),
+    )
+    wanted = {_consumer_signature(m) for m in flat.flattened()}
+    assert _decompositions_per_signature(
+        model, wanted
+    ) == _decompositions_per_signature(flat, wanted)

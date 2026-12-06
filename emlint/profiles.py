@@ -7,36 +7,46 @@ passes. Profiles never alter the 0/1/2 exit-code contract.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import warnings
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Literal, TypeAlias
 
+from emlint.checks import CHECK_SPECS
+from emlint.report import PropertyResult, Severity
+
 ContextValue: TypeAlias = bool | str | int | list[int] | tuple[int, ...]
 
-# Checks whose invariant is deterministic; these alone may be upgraded to
-# "error" by a severity override (heuristic checks cannot). These are also the
-# error-severity checks: if one is skipped for missing context, it must surface
+# Applicability tables derived from the single check-metadata registry
+# (emlint.checks.CHECK_SPECS); never edit them here.
+#
+# Deterministic checks alone may be upgraded to "error" by a severity override
+# (heuristic checks cannot); if one is skipped for missing context it surfaces
 # as inconclusive (exit 2), never a silent skip.
 _DETERMINISTIC_CHECKS = frozenset(
-    {
-        "connectivity",
-        "detectability",
-        "observable_coverage",
-        "probability_bounds",
-    }
+    name for name, spec in CHECK_SPECS.items() if spec.deterministic
 )
 
 # Circuit roles under which a check's verdict is meaningless. A run declaring
 # such a role gets an explicit skipped result, never a pass/fail.
 _UNSUPPORTED_ROLES: dict[str, frozenset[str]] = {
-    "detectability": frozenset({"state_preparation", "post_selected_verification"}),
+    name: spec.unsupported_roles
+    for name, spec in CHECK_SPECS.items()
+    if spec.unsupported_roles
 }
 
-# detectability's observable-flip => detector-trigger invariant presumes the
-# detectors form the complete available syndrome.
+# Boolean context claims a check presumes (detectability: complete_syndrome).
 _CHECK_REQUIRED_CONTEXT: dict[str, tuple[str, ...]] = {
-    "detectability": ("complete_syndrome",),
+    name: spec.required_claims
+    for name, spec in CHECK_SPECS.items()
+    if spec.required_claims
 }
+
+_VALID_OVERRIDE_SEVERITIES = ("error", "warning", "info")
+
+# Context keys that declare the circuit's role. Only these (or a profile) make
+# a check demand its required claims.
+_ROLE_KEYS: tuple[str, ...] = ("circuit_role",)
 
 
 @dataclass(frozen=True)
@@ -57,6 +67,12 @@ class Profile:
     # Per-check severity overrides applied after checks run; validated for
     # direction by validate_severity_override().
     severity_overrides: tuple[tuple[str, str], ...] = ()
+    # Circuit checks (``emlint.circuits.CIRCUIT_CHECKS``) this profile runs
+    # under ``emlint check --circuit``. ``None`` keeps the default circuit
+    # battery (``DEFAULT_CIRCUIT_CHECKS``); a tuple replaces it. DEM runs
+    # ignore this field, so the DEM checks and the circuit checks stay
+    # separate batteries.
+    enabled_circuit_checks: tuple[str, ...] | None = None
 
     def required_context_for(self, check_name: str) -> tuple[str, ...]:
         """Return the context fields this profile demands for *check_name*."""
@@ -80,7 +96,7 @@ PROFILES: dict[str, Profile] = {
             "correctability",
             "detectability",
             "duplicates",
-            "gauge_detectors",
+            "high_probability_mechanisms",
             "null_mechanism",
             "observable_coverage",
             "probability_bounds",
@@ -95,30 +111,33 @@ PROFILES: dict[str, Profile] = {
         name="graphlike",
         description=(
             "For DEMs decoded by a graphlike matcher; enables the mechanism_arity "
-            "arity check (warning, default threshold) and linear_independence "
-            "(warning; dependent observables are legitimate in degenerate codes)."
+            "arity check (warning, default threshold), observable_independence "
+            "and detector_redundancy (warning; dependent observables are "
+            "legitimate in degenerate codes)."
         ),
         enabled_checks=(
             "boundary_symmetry",
             "connectivity",
             "correctability",
             "detectability",
+            "detector_redundancy",
             "duplicates",
-            "gauge_detectors",
-            "linear_independence",
+            "high_probability_mechanisms",
             "mechanism_arity",
             "observable_coverage",
+            "observable_independence",
             "probability_bounds",
             "sensitivity",
         ),
         context_requirements=(),
     ),
-    "surface-code-circuit": Profile(
-        name="surface-code-circuit",
+    "surface-code": Profile(
+        name="surface-code",
         description=(
             "Circuit-level surface-code DEMs where geometric heuristics are "
-            "meaningful; no additional context demands. Enables hook_errors "
-            "and temporal_span."
+            "meaningful; no additional context demands. Enables "
+            "mechanism_time_span (formerly hook_errors and temporal_span), "
+            "which is skipped unless round_axis is declared."
         ),
         enabled_checks=(
             "boundary_symmetry",
@@ -126,12 +145,11 @@ PROFILES: dict[str, Profile] = {
             "correctability",
             "detectability",
             "duplicates",
-            "gauge_detectors",
-            "hook_errors",
+            "high_probability_mechanisms",
+            "mechanism_time_span",
             "observable_coverage",
             "probability_bounds",
             "sensitivity",
-            "temporal_span",
         ),
     ),
     "subsystem-code": Profile(
@@ -155,6 +173,65 @@ PROFILES: dict[str, Profile] = {
     ),
 }
 
+# The default circuit battery, as profile entries.
+_DEFAULT_CIRCUIT_BATTERY: tuple[str, ...] = (
+    "record_lookback",
+    "noiseless_detector_determinism",
+    "irreducible_hook_excess",
+)
+
+# Circuit-level extensions of DEM profiles: ``<base>-circuit`` runs the DEM
+# checks of ``<base>`` on the derived DEM and adds opt-in circuit checks under
+# ``--circuit``.
+PROFILES["surface-code-circuit"] = replace(
+    PROFILES["surface-code"],
+    name="surface-code-circuit",
+    description=(
+        "Circuit-level extension of 'surface-code' for emlint check --circuit: "
+        "the surface-code DEM checks on the derived DEM, the default circuit "
+        "battery, and the opt-in circuit checks noise_model_intent (skipped on "
+        "CLI runs until expected_noise is supplied via Python), "
+        "measurement_coverage, repeat_boundary_tick_consistency and "
+        "two_qubit_noise_operand_symmetry. On a DEM run it equals "
+        "'surface-code' (deprecated there: use 'surface-code')."
+    ),
+    enabled_circuit_checks=(
+        *_DEFAULT_CIRCUIT_BATTERY,
+        "noise_model_intent",
+        "measurement_coverage",
+        "repeat_boundary_tick_consistency",
+        "two_qubit_noise_operand_symmetry",
+    ),
+)
+PROFILES["strict-dem-circuit"] = replace(
+    PROFILES["strict-dem"],
+    name="strict-dem-circuit",
+    description=(
+        "Circuit-level extension of 'strict-dem' for emlint check --circuit: "
+        "the strict-dem DEM checks and context demands on the derived DEM, the "
+        "default circuit battery, and the opt-in fault_propagation_weight "
+        "(skipped on CLI runs until a gadget_contract is supplied via Python). "
+        "On a DEM run it equals 'strict-dem'."
+    ),
+    enabled_circuit_checks=(*_DEFAULT_CIRCUIT_BATTERY, "fault_propagation_weight"),
+)
+PROFILES["leakage"] = Profile(
+    name="leakage",
+    description=(
+        "Leakage-aware Deltakit-Stim circuits (requires emlint check --circuit): "
+        "the default circuit battery plus leakage_relaxation_coverage and "
+        "unheralded_leakage (both need the optional deltakit_stim package and "
+        "skip without leakage instructions). The derived DEM gets the default "
+        "DEM battery."
+    ),
+    enabled_checks=tuple(name for name, spec in CHECK_SPECS.items() if not spec.opt_in),
+    enabled_circuit_checks=(
+        *_DEFAULT_CIRCUIT_BATTERY,
+        "leakage_relaxation_coverage",
+        "unheralded_leakage",
+    ),
+)
+
 # v0.2.4 exposed this profile under its old name. Keep it as an alias so the
 # rename to "graphlike" is additive for existing CLI/config users.
 PROFILES["graphlike-decoder"] = replace(
@@ -166,44 +243,169 @@ PROFILES["graphlike-decoder"] = replace(
     ),
 )
 
+# Deprecated profile names and the profile that replaces each. The CLI prints
+# a deprecation note on standard error when one is selected.
+DEPRECATED_PROFILE_ALIASES: dict[str, str] = {"graphlike-decoder": "graphlike"}
+
+
+def _is_deterministic_code_check(check_name: str) -> bool:
+    """Whether *check_name* is a code-layer check (all are exact GF(2) checks).
+
+    Imported lazily so ``import emlint`` never loads ``emlint.codes``.
+    """
+    from emlint.codes.checks import DETERMINISTIC_CODE_CHECKS
+
+    return check_name in DETERMINISTIC_CODE_CHECKS
+
+
+_SEVERITY_RANK: dict[str, int] = {"info": 0, "warning": 1, "error": 2}
+
+
+def base_severity(check_name: str) -> str:
+    """Return the severity of a failing verdict of *check_name* without context.
+
+    DEM checks read it from :data:`CHECK_SPECS`; deterministic circuit checks
+    and every code-layer check fail at ``error``, the other circuit checks at
+    ``warning``. An unknown (custom) check is taken to be ``error``, so any
+    override lowering it still counts as a downgrade.
+    """
+    spec = CHECK_SPECS.get(check_name)
+    if spec is not None:
+        return spec.severity
+    from emlint.circuits.registry import CIRCUIT_CHECKS, DETERMINISTIC_CIRCUIT_CHECKS
+
+    if check_name in CIRCUIT_CHECKS and check_name not in DETERMINISTIC_CIRCUIT_CHECKS:
+        return "warning"
+    return "error"
+
 
 def validate_severity_override(
-    check_name: str, severity: str, *, allow_downgrade: bool = False
+    check_name: str,
+    severity: str,
+    *,
+    allow_downgrade: bool = False,
+    effective_severity: str | None = None,
 ) -> None:
     """Reject overrides outside the allowed directions of the severity contract.
 
-    Heuristic checks may not be upgraded to ``error``. Downgrading to
-    ``warning`` or ``info`` requires an explicit opt-in
+    Heuristic checks may not be upgraded to ``error``. Lowering a check below
+    its effective severity requires an explicit opt-in
     (``allow_downgrade=True``, wired to the CLI's
     ``--allow-severity-downgrade``), because a downgrade weakens exit-code
-    blocking (``1 -> 2`` or ``1/2 -> 0``). The opt-in lives here so every
-    caller — CLI, library API, and profile declarations — goes through the
-    same gate.
+    blocking (``1 -> 2`` or ``1/2 -> 0``). The effective severity is
+    *effective_severity* when given (the CLI passes a profile's override),
+    else the check's :func:`base_severity`; an override at or above it is
+    not a downgrade. The opt-in lives here so every caller — CLI, library
+    API, and profile declarations — goes through the same gate.
     """
-    if severity not in {"error", "warning", "info"}:
+    if severity not in _VALID_OVERRIDE_SEVERITIES:
         raise ValueError(f"invalid override severity {severity!r} for {check_name}")
     if severity == "error":
-        if check_name not in _DETERMINISTIC_CHECKS:
+        from emlint.circuits.registry import DETERMINISTIC_CIRCUIT_CHECKS
+
+        if (
+            check_name not in _DETERMINISTIC_CHECKS
+            and check_name not in DETERMINISTIC_CIRCUIT_CHECKS
+            and not _is_deterministic_code_check(check_name)
+        ):
             raise ValueError(
                 f"{check_name} is heuristic and cannot be upgraded to error; "
                 "only deterministic checks may be promoted"
             )
-    elif not allow_downgrade:
+        return
+    effective = effective_severity or base_severity(check_name)
+    if (
+        _SEVERITY_RANK[severity] < _SEVERITY_RANK.get(effective, 2)
+        and not allow_downgrade
+    ):
         raise ValueError(
-            f"downgrading {check_name} to {severity} weakens the severity "
-            "contract; pass --allow-severity-downgrade (CLI) or "
+            f"downgrading {check_name} from {effective} to {severity} weakens "
+            "the severity contract; pass --allow-severity-downgrade (CLI) or "
             "allow_downgrade=True (library) to permit it"
         )
 
 
+def validate_severity_overrides(
+    overrides: Mapping[object, object],
+    valid_checks: Iterable[str],
+    *,
+    allow_downgrade: bool = False,
+    effective_severities: Mapping[str, str] | None = None,
+) -> dict[str, Severity]:
+    """Validate a whole ``{check: severity}`` override table.
+
+    Checks every key against *valid_checks* and every value against
+    :func:`validate_severity_override`, raising :class:`ValueError` on the
+    first invalid entry. Returns the table with its values typed as
+    severities, in input order. Shared by the CLI (config-file
+    ``severity_overrides``) so it and the dispatcher (profile overrides) go
+    through one validation path. *effective_severities* maps a check to the
+    severity it has before these overrides (a profile's override); checks
+    absent from it are judged against their :func:`base_severity`.
+    """
+    valid = list(valid_checks)
+    validated: dict[str, Severity] = {}
+    for name, target in overrides.items():
+        if not isinstance(name, str):
+            raise ValueError(f"Unknown check {name!r} in severity_overrides.")
+        if not isinstance(target, str):
+            raise ValueError(
+                f"Invalid override severity {target!r} for {name}; "
+                "expected 'error', 'warning', or 'info'."
+            )
+        if name not in valid:
+            raise ValueError(
+                f"Unknown check {name!r} in severity_overrides. "
+                f"Available: {', '.join(valid)}."
+            )
+        if target not in _VALID_OVERRIDE_SEVERITIES:
+            raise ValueError(
+                f"Invalid override severity {target!r} for {name}; "
+                "expected 'error', 'warning', or 'info'."
+            )
+        validate_severity_override(
+            name,
+            target,
+            allow_downgrade=allow_downgrade,
+            effective_severity=(effective_severities or {}).get(name),
+        )
+        validated[name] = target
+    return validated
+
+
+def apply_severity_override(
+    result: PropertyResult | None, target: str
+) -> Severity | None:
+    """Set *result*'s severity to *target* and return its original severity.
+
+    Only verdicts are overridden: a missing result (check not run) or a
+    skipped/inconclusive one is left untouched and ``None`` is returned, so
+    the caller can surface the no-effect override. *target* must already be
+    validated (:func:`validate_severity_override`). This is the one place a
+    result's severity is rewritten after a check ran.
+    """
+    if result is None or result.status != "verdict":
+        return None
+    if target not in _VALID_OVERRIDE_SEVERITIES:
+        raise ValueError(f"invalid override severity {target!r} for {result.name}")
+    original = result.severity
+    result.severity = target
+    return original
+
+
 def parse_context_value(raw: str) -> bool | str:
-    """Parse a CLI/TOML context scalar: booleans stay booleans, rest is str."""
-    lowered = raw.lower()
+    """Parse a CLI/TOML context scalar: booleans stay booleans, rest is str.
+
+    Surrounding whitespace is stripped, so ``" true "`` is the boolean the
+    context schema also reads it as.
+    """
+    stripped = raw.strip()
+    lowered = stripped.lower()
     if lowered == "true":
         return True
     if lowered == "false":
         return False
-    return raw
+    return stripped
 
 
 def _skip_reason(
@@ -214,21 +416,30 @@ def _skip_reason(
     """Return (reason, declared_unsupported_role) or None if the check may run."""
     if not context and profile is None:
         return None
+    spec = CHECK_SPECS.get(check_name)
     role = context.get("circuit_role")
     blocked = _UNSUPPORTED_ROLES.get(check_name, frozenset())
     if isinstance(role, str) and role in blocked:
-        # An explicit complete_syndrome=True claim re-enables the check: the
-        # user asserts the syndrome is complete despite the unusual role.
-        if check_name == "detectability" and context.get("complete_syndrome") is True:
+        # An explicit override claim (detectability: complete_syndrome=True)
+        # re-enables the check: the user asserts the presumption holds despite
+        # the unusual role.
+        override = spec.role_override_claim if spec is not None else None
+        if override is not None and context.get(override) is True:
             return None
         return (
             f"circuit_role={role!r} is outside the check's applicability domain",
             True,
         )
     required = list(_CHECK_REQUIRED_CONTEXT.get(check_name, ()))
-    if check_name == "detectability" and "complete_syndrome" in context:
-        if context.get("complete_syndrome") is not True:
-            return ("complete_syndrome must be true for detectability", False)
+    for claim in required:
+        if claim in context and context.get(claim) is not True:
+            return (f"{claim} must be true for {check_name}", False)
+    # A check's own required claims are demanded only once a role is declared
+    # (or a profile is selected): data keys such as ``round_axis`` or
+    # ``expected_observables`` alone say nothing about the syndrome's
+    # completeness.
+    if profile is None and not any(key in context for key in _ROLE_KEYS):
+        required = []
     if profile is not None:
         required = list(
             dict.fromkeys(required + list(profile.required_context_for(check_name)))
@@ -246,15 +457,26 @@ def applicability_skip_reason(
 ) -> str | None:
     """Return why *check_name* must be skipped, or None if it may run.
 
+    Deprecated: use :func:`applicability_skip`, which also returns the
+    status. This function will be removed in a later minor release.
+
     Combines two sources per the applicability contract:
     - declared unsupported circuit roles (never a verdict);
     - missing context fields required by the check itself or the profile.
 
     Applicability is opt-in: when no context is declared at all (the default
-    invocation), every check runs as before. Demanding context only once the
-    user starts declaring it keeps existing behavior byte-identical while
-    making partial declarations explicit.
+    invocation), every check runs as before. A check's own required claims
+    are demanded only once a role (``circuit_role``) or a profile is declared;
+    data keys alone (``round_axis``, ``expected_observables``, ...) do not
+    demand them. A required claim
+    that is declared but not true always blocks the check.
     """
+    warnings.warn(
+        "applicability_skip_reason is deprecated; use applicability_skip, "
+        "which also returns the status.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     skip = applicability_skip(check_name, context, profile)
     return skip[0] if skip is not None else None
 

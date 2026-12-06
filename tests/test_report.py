@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import json
-import math
 from typing import Literal
 
 import pytest
 from hypothesis import given
 import hypothesis.strategies as st
 
-from emlint.checks import _xor_fold
+from emlint.checks._common import _xor_fold
 from emlint.report import (
     PropertyResult,
     Report,
@@ -272,12 +271,13 @@ def test_format_sarif_is_valid_sarif():
     data = json.loads(format_sarif(_report(_failed("detectability"))))
     assert data["version"] == "2.1.0"
     assert len(data["runs"]) == 1
-    assert data["runs"][0]["results"][0]["ruleId"] == "detectability"
+    assert data["runs"][0]["results"][0]["ruleId"] == "DEM001"
+    assert data["runs"][0]["results"][0]["properties"]["check_name"] == "detectability"
 
 
 def test_format_sarif_reports_only_failures():
     data = json.loads(format_sarif(_report(_passed(), _failed("sensitivity"))))
-    assert [r["ruleId"] for r in data["runs"][0]["results"]] == ["sensitivity"]
+    assert [r["ruleId"] for r in data["runs"][0]["results"]] == ["DEM002"]
 
 
 # ---------------------------------------------------------------------------
@@ -421,7 +421,7 @@ def test_sarif_excludes_non_verdict_results():
         format_sarif(_report(_failed("duplicates"), _skipped(), _inconclusive()))
     )
     rule_ids = [r["ruleId"] for r in data["runs"][0]["results"]]
-    assert rule_ids == ["duplicates"]
+    assert rule_ids == ["DEM005"]
 
 
 # ---------------------------------------------------------------------------
@@ -633,3 +633,110 @@ def test_cascade_inconclusive_on_substrate_error():
     ]
     assert by_name["correctability"].status == "inconclusive"
     assert report.context == {"single_decoding_graph": True, "complete_syndrome": True}
+
+
+def test_rule_ids_across_text_json_and_sarif():
+    import emlint
+    from emlint.checks import ALL_CHECKS
+    from emlint.report import RESERVED_RULE_PREFIXES, RULE_IDS
+
+    assert set(RULE_IDS) == set(ALL_CHECKS)
+    assert len(set(RULE_IDS.values())) == len(RULE_IDS)
+    assert all(rid.startswith("DEM") for rid in RULE_IDS.values())
+    assert RESERVED_RULE_PREFIXES == ("DEM", "CIRC", "QEC")
+
+    report = emlint.check("error(0.1) L0\n")
+    text = format_text(report)
+    assert "[DEM001] detectability:" in text
+
+    json_data = json.loads(format_json(report))
+    det_json = next(r for r in json_data["results"] if r["name"] == "detectability")
+    assert det_json["rule_id"] == "DEM001"
+
+    sarif_data = json.loads(format_sarif(report))
+    det_sarif = next(
+        r
+        for r in sarif_data["runs"][0]["results"]
+        if r["properties"]["check_name"] == "detectability"
+    )
+    assert det_sarif["ruleId"] == "DEM001"
+
+
+def test_cause_tags_in_counter_example_data():
+    import stim
+    from emlint.checks import check_correctability, check_duplicates
+    from emlint.frontends import from_stim_dem
+    from emlint.model import ErrorMechanism, ErrorModel
+
+    rep_only = ErrorModel(
+        {0},
+        set(),
+        [ErrorMechanism(0.1, frozenset({0}), frozenset(), repeated_targets=("D0",))],
+    )
+    assert (
+        check_duplicates(rep_only).counter_example_data["cause"]
+        == "repeated_target_in_mechanism"
+    )
+
+    col_only = from_stim_dem(stim.DetectorErrorModel("error(0.1) D0\nerror(0.2) D0\n"))
+    assert (
+        check_duplicates(col_only).counter_example_data["cause"]
+        == "duplicate_signature_across_mechanisms"
+    )
+
+    both = ErrorModel(
+        {0},
+        set(),
+        [
+            ErrorMechanism(0.1, frozenset({0}), frozenset(), repeated_targets=("D0",)),
+            ErrorMechanism(0.2, frozenset({0}), frozenset()),
+        ],
+    )
+    assert (
+        check_duplicates(both).counter_example_data["cause"]
+        == "repeated_target_and_duplicate_signature"
+    )
+
+    amb = from_stim_dem(stim.DetectorErrorModel("error(0.1) D0 L0\nerror(0.1) D0 L1\n"))
+    assert (
+        check_correctability(amb).counter_example_data["cause"]
+        == "same_syndrome_disagreeing_observables"
+    )
+
+
+def test_context_values_json_cannot_encode_are_stamped_json_safe():
+    # A frozenset (documented for expected_detector_ids), a TOML datetime and
+    # non-finite floats crashed format_json/format_sarif (exit 1 through the
+    # CLI) or produced bare NaN/Infinity tokens, which are not JSON.
+    import datetime
+    import json
+
+    import emlint
+    from emlint.report import format_json, format_sarif
+
+    report = emlint.check(
+        "error(0.01) D0 L0\ndetector D0",
+        context={"expected_detector_ids": frozenset({10, 2, 0})},
+    )
+    report.context["calibration_metadata"] = {
+        "taken": datetime.datetime(1979, 5, 27, 7, 32, tzinfo=datetime.timezone.utc),
+        "t1": float("nan"),
+        "t2": float("inf"),
+    }
+
+    def strict(text: str) -> dict:
+        def reject(token: str) -> None:
+            raise ValueError(token)
+
+        return json.loads(text, parse_constant=reject)
+
+    for payload in (
+        strict(format_json(report))["context"],
+        strict(format_sarif(report))["runs"][0]["properties"]["context"],
+    ):
+        assert payload["expected_detector_ids"] == [0, 2, 10]
+        assert payload["calibration_metadata"] == {
+            "taken": "1979-05-27T07:32:00+00:00",
+            "t1": "nan",
+            "t2": "inf",
+        }

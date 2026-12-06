@@ -1,4 +1,8 @@
-"""Circuit context for circlint (emlint[circuits])."""
+"""Circuit context: a circuit with its lowered DEM.
+
+``frontend.from_circuit`` builds a :class:`CircuitContext`; the circuit checks
+accept one wherever they accept a circuit.
+"""
 
 from __future__ import annotations
 
@@ -16,7 +20,9 @@ from emlint.model import ErrorModel
 class CircuitContext:
     """Immutable container tying a ``stim.Circuit`` to its lowered DEM."""
 
-    circuit: stim.Circuit
+    # A stim.Circuit, or a deltakit_stim.Circuit when the frontend fell back
+    # to Deltakit-Stim syntax (leakage instructions).
+    circuit: "stim.Circuit | Any"
     dem: "stim.DetectorErrorModel | None"
     model: ErrorModel | None
     dem_options: Mapping[str, Any] = dataclasses.field(

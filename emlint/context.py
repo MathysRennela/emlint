@@ -10,12 +10,18 @@ CLI) rather than being silently ignored.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
-from emlint.model import ErrorModel, normalize_allowed_rates, validate_channel_spec
+from emlint.model import (
+    FAULT_PROVENANCE_VALUES,
+    ErrorModel,
+    normalize_allowed_rates,
+    validate_channel_spec,
+)
 
 CONTEXT_SCHEMA_VERSION = "1"
 
@@ -30,6 +36,9 @@ KNOWN_CONTEXT_KEYS: frozenset[str] = frozenset(
         "noise_convention",
         "dem_assembly",
         "round_axis",
+        "expected_distance",
+        "expected_redundancy",
+        "max_load",
         # Absence-of-structure declarations
         "expected_observables",
         "expected_detector_ids",
@@ -43,14 +52,61 @@ KNOWN_CONTEXT_KEYS: frozenset[str] = frozenset(
         "input_kind",
         "circuit_checks",
         "dem_buildable",
+        "dem_options",
         # Noise-channel, rate-snapshot, and calibration / leakage metadata
         "channel_spec",
         "allowed_rates",
         "calibration_metadata",
         # Declared relational / equivalence label alignment metadata
         "declared_alignment",
+        "relation_intent",
     }
 )
+
+_VALID_RELATION_INTENTS: frozenset[str] = frozenset(
+    {"derived", "support_faithful", "extended"}
+)
+
+# Values ``duplicates`` reads from ``dem_assembly``; anything else would be a
+# silent no-op, so it is rejected.
+_VALID_DEM_ASSEMBLIES: tuple[str, ...] = ("monolithic", "concatenated")
+
+
+def _parse_dem_assembly(value: object) -> str | None:
+    """Parse the ``dem_assembly`` declaration read by ``duplicates``."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or value.strip() not in _VALID_DEM_ASSEMBLIES:
+        raise ValueError(
+            f"dem_assembly must be 'monolithic' or 'concatenated' (got {value!r})"
+        )
+    return value.strip()
+
+
+def _parse_fault_provenance(value: object) -> str | None:
+    """Parse ``fault_provenance`` against the values ``ErrorModel`` accepts."""
+    parsed = _parse_string(value, "fault_provenance")
+    if parsed is None:
+        return None
+    if parsed not in FAULT_PROVENANCE_VALUES:
+        raise ValueError(
+            "fault_provenance must be one of "
+            f"{', '.join(FAULT_PROVENANCE_VALUES)} (got {parsed!r})"
+        )
+    return parsed
+
+
+def _parse_relation_intent(value: object) -> str | None:
+    """Parse the ``relation_intent`` declaration for ``emlint relate``."""
+    parsed = _parse_string(value, "relation_intent")
+    if parsed is None:
+        return None
+    if parsed not in _VALID_RELATION_INTENTS:
+        raise ValueError(
+            "relation_intent must be one of 'derived', 'support_faithful', "
+            f"or 'extended' (got {parsed!r})"
+        )
+    return parsed
 
 
 def _parse_signed_int(value: object, name: str) -> int | None:
@@ -67,6 +123,14 @@ def _parse_signed_int(value: object, name: str) -> int | None:
         except ValueError as exc:
             raise ValueError(f"{name} must be an integer") from exc
     raise ValueError(f"{name} must be an integer")
+
+
+def _parse_positive_int(value: object, name: str) -> int | None:
+    """Parse an exact positive integer context parameter (``expected_distance``)."""
+    parsed = _parse_signed_int(value, name)
+    if parsed is not None and parsed < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return parsed
 
 
 def _parse_nonnegative_count(value: object, name: str) -> int | None:
@@ -89,12 +153,42 @@ def _parse_nonnegative_count(value: object, name: str) -> int | None:
     return count
 
 
+def _parse_unit_interval_float(value: object, name: str) -> float | None:
+    """Parse a finite context probability in the closed interval [0, 1]."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number in [0, 1]")
+    if isinstance(value, (int, float, str)):
+        try:
+            parsed = float(value)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(f"{name} must be a finite number in [0, 1]") from exc
+    else:
+        raise ValueError(f"{name} must be a finite number in [0, 1]")
+    if not math.isfinite(parsed) or not 0 <= parsed <= 1:
+        raise ValueError(f"{name} must be a finite number in [0, 1]")
+    return parsed
+
+
 def _parse_detector_ids(value: object) -> frozenset[int] | None:
-    """Parse exact detector IDs from a list, set, or comma-separated string."""
+    """Parse exact detector IDs from a list, set, or comma-separated string.
+
+    An explicit empty collection declares a detector-free DEM. An empty (or
+    blank) string is rejected: it is what ``--context expected_detector_ids=``
+    or an unset shell variable produces, and reading it as the empty set
+    would declare no detectors and hide dead ones.
+    """
     if value is None:
         return None
     if isinstance(value, str):
-        raw_ids: list[object] = [] if not value.strip() else list(value.split(","))
+        if not value.strip():
+            raise ValueError(
+                "expected_detector_ids must list at least one detector ID when "
+                "given as a string (got an empty value); pass an empty list "
+                "through the Python API to declare a detector-free DEM"
+            )
+        raw_ids: list[object] = list(value.split(","))
     elif isinstance(value, (list, tuple, set, frozenset)):
         raw_ids = list(value)
     else:
@@ -148,7 +242,7 @@ def _parse_string(value: object, name: str, *, allow_empty: bool = False) -> str
 
     Scalar TOML/CLI values (``bool``/``int``/``float``) are stringified, as the
     pre-schema parser did for provenance fields (so e.g. a numeric
-    ``circuit_converter_version = 1.0`` keeps working, #121); containers and
+    ``circuit_converter_version = 1.0`` keeps working); containers and
     other non-scalar types fail loudly.
     """
     if value is None:
@@ -188,8 +282,14 @@ class ContextSchema:
     decoder: str | None = None
     single_decoding_graph: bool | None = None
     noise_convention: str | None = None
-    dem_assembly: bool | str | None = None
+    dem_assembly: str | None = None
     round_axis: int | None = None
+    # Declared code distance: the refutation target of ``distance`` (opt-in).
+    expected_distance: int | None = None
+    # Declared code-family detector redundancy: the gate of ``detector_redundancy``.
+    expected_redundancy: int | None = None
+    # Opt-in folded detector-noise probability bound.
+    max_load: float | None = None
     # Absence-of-structure declarations
     expected_observables: int | None = None
     expected_detector_ids: frozenset[int] | None = None
@@ -203,12 +303,14 @@ class ContextSchema:
     input_kind: str | None = None
     circuit_checks: str | None = None
     dem_buildable: bool | None = None
+    dem_options: str | None = None
     # Noise-channel, rate-snapshot, and calibration / leakage metadata
     channel_spec: Mapping[str, Any] | None = None
     allowed_rates: tuple[float, ...] | None = None
     calibration_metadata: Mapping[str, Any] | None = None
     # Declared relational / equivalence label alignment
     declared_alignment: Mapping[str, Any] | None = None
+    relation_intent: str | None = None
 
     def apply_to_model(self, model: ErrorModel) -> None:
         """Populate ``ErrorModel`` provenance and calibration fields in place.
@@ -247,6 +349,9 @@ class ContextSchema:
             "noise_convention",
             "dem_assembly",
             "round_axis",
+            "expected_distance",
+            "expected_redundancy",
+            "max_load",
             "expected_observables",
             "fault_provenance",
             "transformation_note",
@@ -256,6 +361,8 @@ class ContextSchema:
             "input_kind",
             "circuit_checks",
             "dem_buildable",
+            "dem_options",
+            "relation_intent",
         )
         for name in scalar_fields:
             val = getattr(self, name)
@@ -292,6 +399,10 @@ def parse_context(
                 f"Unsupported context schema_version {raw.schema_version!r}; "
                 f"expected {CONTEXT_SCHEMA_VERSION!r}"
             )
+        # A directly constructed schema bypasses the field parsers: validate
+        # its populated fields the same way (ContextSchema(expected_distance=0)
+        # is as invalid as the mapping {"expected_distance": 0}).
+        parse_context(raw.to_dict(), strict=True)
         return raw
     if not isinstance(raw, Mapping):
         raise ValueError(
@@ -321,9 +432,7 @@ def parse_context(
                 f"expected {CONTEXT_SCHEMA_VERSION!r}"
             )
 
-    dem_assembly = raw.get("dem_assembly")
-    if dem_assembly is not None and not isinstance(dem_assembly, (bool, str)):
-        raise ValueError("dem_assembly must be a string or boolean")
+    dem_assembly = _parse_dem_assembly(raw.get("dem_assembly"))
 
     channel_spec_raw = raw.get("channel_spec")
     try:
@@ -357,11 +466,18 @@ def parse_context(
         noise_convention=_parse_string(raw.get("noise_convention"), "noise_convention"),
         dem_assembly=dem_assembly,
         round_axis=_parse_signed_int(raw.get("round_axis"), "round_axis"),
+        expected_distance=_parse_positive_int(
+            raw.get("expected_distance"), "expected_distance"
+        ),
+        expected_redundancy=_parse_nonnegative_count(
+            raw.get("expected_redundancy"), "expected_redundancy"
+        ),
+        max_load=_parse_unit_interval_float(raw.get("max_load"), "max_load"),
         expected_observables=_parse_nonnegative_count(
             raw.get("expected_observables"), "expected_observables"
         ),
         expected_detector_ids=_parse_detector_ids(raw.get("expected_detector_ids")),
-        fault_provenance=_parse_string(raw.get("fault_provenance"), "fault_provenance"),
+        fault_provenance=_parse_fault_provenance(raw.get("fault_provenance")),
         transformation_note=_parse_string(
             raw.get("transformation_note"),
             "transformation_note",
@@ -379,6 +495,7 @@ def parse_context(
         input_kind=_parse_string(raw.get("input_kind"), "input_kind"),
         circuit_checks=_parse_string(raw.get("circuit_checks"), "circuit_checks"),
         dem_buildable=_parse_bool(raw.get("dem_buildable"), "dem_buildable"),
+        dem_options=_parse_string(raw.get("dem_options"), "dem_options"),
         channel_spec=channel_spec,
         allowed_rates=allowed_rates,
         calibration_metadata=_parse_string_keyed_mapping(
@@ -387,6 +504,7 @@ def parse_context(
         declared_alignment=_parse_string_keyed_mapping(
             raw.get("declared_alignment"), "declared_alignment"
         ),
+        relation_intent=_parse_relation_intent(raw.get("relation_intent")),
     )
 
 

@@ -1,4 +1,4 @@
-"""Tests for the unified provenance and calibration-metadata context schema (#121)."""
+"""Tests for the unified provenance and calibration-metadata context schema."""
 
 from __future__ import annotations
 
@@ -38,6 +38,7 @@ def test_parse_context_full_schema_round_trip_and_apply_to_model() -> None:
         "noise_convention": "independent",
         "dem_assembly": "monolithic",
         "round_axis": "-1",
+        "max_load": "0.3",
         "expected_observables": "2",
         "expected_detector_ids": "0,1,2",
         "fault_provenance": "transformed",
@@ -53,6 +54,7 @@ def test_parse_context_full_schema_round_trip_and_apply_to_model() -> None:
     schema = parse_context(raw)
     assert schema.complete_syndrome is True
     assert schema.round_axis == -1
+    assert schema.max_load == 0.3
     assert schema.expected_observables == 2
     assert schema.expected_detector_ids == frozenset({0, 1, 2})
     assert schema.allowed_rates == (0.001, 0.002)
@@ -169,3 +171,62 @@ def test_known_context_keys_matches_dataclass_fields() -> None:
     from dataclasses import fields
 
     assert KNOWN_CONTEXT_KEYS == frozenset(f.name for f in fields(ContextSchema))
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("expected_distance", 0),
+        ("expected_distance", -3),
+        ("expected_distance", True),
+        ("expected_redundancy", -1),
+        ("expected_redundancy", True),
+        ("max_load", -0.1),
+        ("max_load", 1.1),
+        ("max_load", True),
+        ("max_load", float("nan")),
+        ("round_axis", True),
+    ],
+)
+def test_direct_schema_is_validated_like_a_mapping(field, value):
+    """ContextSchema(...) built directly no longer bypasses the field
+    validation that the equivalent mapping goes through."""
+    with pytest.raises(ValueError):
+        parse_context({field: value})
+    with pytest.raises(ValueError):
+        parse_context(ContextSchema(**{field: value}))
+    with pytest.raises(ValueError):
+        emlint.check("error(0.1) D0 L0", context=ContextSchema(**{field: value}))
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [("3", 3), (3, 3), (" 7", 7)],
+)
+def test_expected_distance_parses_positive_integers(raw, expected):
+    """The declared target keys have dedicated validation tests."""
+    assert parse_context({"expected_distance": raw}).expected_distance == expected
+    assert parse_context({"expected_redundancy": raw}).expected_redundancy == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("0.3", 0.3), (0.3, 0.3), (0, 0.0), (1, 1.0)],
+)
+def test_max_load_parses_unit_interval_values(raw, expected):
+    schema = parse_context({"max_load": raw})
+    assert schema.max_load == expected
+    assert schema.to_dict() == {"max_load": expected}
+
+
+def test_expected_detector_ids_empty_string_rejected_empty_list_kept() -> None:
+    """An empty string (``--context expected_detector_ids=``) would declare no
+    detectors and hide dead ones; an explicit empty collection still
+    declares a detector-free DEM."""
+    for raw in ("", "  "):
+        with pytest.raises(ValueError, match="expected_detector_ids"):
+            parse_context({"expected_detector_ids": raw}, strict=True)
+    assert (
+        parse_context({"expected_detector_ids": []}, strict=True).expected_detector_ids
+        == frozenset()
+    )

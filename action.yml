@@ -1,5 +1,5 @@
 name: emlint DEM Check
-description: Static linter for Stim Detector Error Models (DEMs) with SARIF Code Scanning upload and PR summary
+description: Lint Stim detector error models (DEMs) with emlint, upload findings to GitHub code scanning, and summarize the job
 author: Mathys Rennela
 
 branding:
@@ -8,38 +8,42 @@ branding:
 
 inputs:
   source:
-    description: Path to a .dem file (or raw DEM text) to lint
+    description: What to lint - a .dem file, a directory (searched recursively for .dem files, or .stim files with circuit true), a glob pattern such as dems/**/*.dem, or raw DEM text
     required: true
+  circuit:
+    description: Lint Stim circuits (.stim) instead of DEMs - runs emlint check --circuit, which builds each circuit's DEM and also runs the circuit checks (true or false)
+    required: false
+    default: "false"
   profile:
-    description: Optional emlint profile (e.g. strict-dem, graphlike, surface-code-circuit, subsystem-code)
+    description: Optional emlint DEM profile, for example strict-dem, graphlike, surface-code or subsystem-code
     required: false
     default: ""
   only:
-    description: Comma-separated list of checks to run exclusively
+    description: Comma-separated checks to run; empty runs the default checks
     required: false
     default: ""
   ignore:
-    description: Comma-separated list of checks to exclude
+    description: Comma-separated checks to skip
     required: false
     default: ""
   severity:
-    description: Minimum severity to display and gate on (error, warning, info)
+    description: Minimum severity to show and fail on - error, warning or info
     required: false
     default: warning
   context:
-    description: Newline-separated KEY=VALUE entries passed via --context
+    description: Context declarations, one KEY=VALUE per line, each passed as --context
     required: false
     default: ""
   sarif-file:
-    description: Path where SARIF output is written when upload-sarif is enabled
+    description: Where the SARIF (Static Analysis Results Interchange Format) report is written when upload-sarif is true
     required: false
     default: emlint-results.sarif
   upload-sarif:
-    description: Upload SARIF report to GitHub Code Scanning (true/false)
+    description: Upload the SARIF report to GitHub code scanning (true or false)
     required: false
     default: "true"
   emlint-version:
-    description: Optional emlint version specifier (e.g. ==0.2.6); empty installs latest PyPI release
+    description: Optional emlint version specifier, for example ==0.2.7; empty installs the latest release from PyPI
     required: false
     default: ""
   python-version:
@@ -49,26 +53,30 @@ inputs:
 
 outputs:
   exit-code:
-    description: Stable emlint exit code (0=pass, 1=errors, 2=warnings/inconclusive, 3=unlintable/invalid config)
+    description: emlint exit code - 0 passed, 1 error finding, 2 warnings or inconclusive only, 3 input or configuration could not be linted
     value: ${{ steps.run-emlint.outputs.exit-code }}
   sarif-file:
-    description: Path to the generated SARIF file
+    description: Path of the SARIF report
     value: ${{ inputs.sarif-file }}
 
 runs:
   using: composite
   steps:
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: ${{ inputs.python-version }}
 
     - name: Install emlint
       shell: bash
+      env:
+        # Through the environment, never pasted into the script: a version
+        # spec containing a quote must not run as shell code.
+        EMLINT_VERSION: ${{ inputs.emlint-version }}
       run: |
         python -m pip install --upgrade pip
-        if [ -n "${{ inputs.emlint-version }}" ]; then
-          python -m pip install "emlint${{ inputs.emlint-version }}"
+        if [ -n "$EMLINT_VERSION" ]; then
+          python -m pip install "emlint${EMLINT_VERSION}"
         else
           python -m pip install emlint
         fi
@@ -78,6 +86,7 @@ runs:
       shell: bash
       env:
         EMLINT_SOURCE: ${{ inputs.source }}
+        EMLINT_CIRCUIT: ${{ inputs.circuit }}
         EMLINT_PROFILE: ${{ inputs.profile }}
         EMLINT_ONLY: ${{ inputs.only }}
         EMLINT_IGNORE: ${{ inputs.ignore }}
@@ -87,7 +96,16 @@ runs:
         EMLINT_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
       run: |
         set +e
-        ARGS=(check "$EMLINT_SOURCE" --severity "$EMLINT_SEVERITY")
+        # The source goes after "--" at each call below, so a source that
+        # looks like an option (--help) is linted as a target, not obeyed.
+        ARGS=(check --severity "$EMLINT_SEVERITY")
+        if [ "$EMLINT_CIRCUIT" = "true" ]; then
+          ARGS+=(--circuit)
+        elif [ "$EMLINT_CIRCUIT" != "false" ]; then
+          echo "emlint action: circuit must be true or false, got '$EMLINT_CIRCUIT'" >&2
+          echo "exit-code=3" >> "$GITHUB_OUTPUT"
+          exit 3
+        fi
         if [ -n "$EMLINT_PROFILE" ]; then
           ARGS+=(--profile "$EMLINT_PROFILE")
         fi
@@ -103,21 +121,36 @@ runs:
           fi
         done <<< "$EMLINT_CONTEXT"
 
-        emlint "${ARGS[@]}" --format text
+        emlint "${ARGS[@]}" --format text -- "$EMLINT_SOURCE"
         TEXT_RC=$?
 
         if [ "$EMLINT_UPLOAD_SARIF" = "true" ]; then
-          emlint "${ARGS[@]}" --format sarif > "$EMLINT_SARIF_FILE" || true
+          emlint "${ARGS[@]}" --format sarif -- "$EMLINT_SOURCE" > "$EMLINT_SARIF_FILE" || true
         fi
 
         echo "exit-code=$TEXT_RC" >> "$GITHUB_OUTPUT"
 
+        # The source may be raw DEM text: never paste it into the Markdown
+        # table as is (a newline, "|" or "`" would break the table).
+        SHOWN_SOURCE="$EMLINT_SOURCE"
+        if [[ "$SHOWN_SOURCE" == *$'\n'* ]]; then
+          SHOWN_SOURCE="raw text, $(printf '%s' "$EMLINT_SOURCE" | awk 'END { print NR }') lines"
+        fi
+        # A variable holds the replacement: bash 3.2 (macOS) keeps the
+        # backslash of an inline \' replacement.
+        QUOTE="'"
+        SHOWN_SOURCE="${SHOWN_SOURCE//\`/$QUOTE}"
+        SHOWN_SOURCE="${SHOWN_SOURCE//|/\\|}"
+        if [ "${#SHOWN_SOURCE}" -gt 200 ]; then
+          SHOWN_SOURCE="${SHOWN_SOURCE:0:200}..."
+        fi
         {
           echo "## emlint Summary"
           echo ""
           echo "| Field | Value |"
           echo "|---|---|"
-          echo "| Source | \`$EMLINT_SOURCE\` |"
+          echo "| Source | \`$SHOWN_SOURCE\` |"
+          echo "| Input kind | $([ "$EMLINT_CIRCUIT" = "true" ] && echo circuit || echo DEM) |"
           echo "| Severity gate | \`$EMLINT_SEVERITY\` |"
           echo "| Exit code | \`$TEXT_RC\` (0=pass, 1=error, 2=warning/inconclusive, 3=input/config error) |"
         } >> "$GITHUB_STEP_SUMMARY"
@@ -126,6 +159,6 @@ runs:
 
     - name: Upload SARIF to GitHub Code Scanning
       if: always() && inputs.upload-sarif == 'true' && hashFiles(inputs.sarif-file) != ''
-      uses: github/codeql-action/upload-sarif@v3
+      uses: github/codeql-action/upload-sarif@v4
       with:
         sarif_file: ${{ inputs.sarif-file }}

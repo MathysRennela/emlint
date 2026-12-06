@@ -15,14 +15,18 @@ import pytest
 
 import emlint
 from emlint import _ReadOnlyModelView
-from emlint.checks import ALL_CHECKS, DEFAULT_CHECKS
+from emlint.checks import ALL_CHECKS, CHECK_SPECS, DEFAULT_CHECKS
 from emlint.model import ErrorMechanism, ErrorModel
 from emlint.report import PropertyResult
 from helpers import _mech, _model
 
 
 def test_default_battery_excludes_only_documented_opt_in_checks():
-    assert set(ALL_CHECKS) - set(DEFAULT_CHECKS) == {"mechanism_arity"}
+    assert set(ALL_CHECKS) - set(DEFAULT_CHECKS) == {
+        "mechanism_arity",
+        "boundary_symmetry",
+        "distance",
+    }
     assert set(DEFAULT_CHECKS) <= set(ALL_CHECKS)
 
 
@@ -42,7 +46,9 @@ def test_registered_check_satisfies_result_contract(
     assert result.severity in {"error", "warning", "info"}
     if result.status != "verdict":
         # A skip is exit-neutral and explains itself in `message`; the
-        # counter-example contract applies to failing verdicts only.
+        # counter-example contract applies to failing verdicts only. A
+        # non-verdict is never a pass.
+        assert not result.passed
         return
     if result.passed:
         assert result.counter_example is None
@@ -50,6 +56,17 @@ def test_registered_check_satisfies_result_contract(
     else:
         assert result.counter_example is not None
         assert result.counter_example_data is not None
+
+
+def _declared_round_axis(name: str) -> dict[str, int]:
+    """A check that needs a round axis skips without one; declare Stim's."""
+    return {"round_axis": -1} if CHECK_SPECS[name].accepts_round_axis else {}
+
+
+# A check gated on a declaration fails only once it is declared.
+_CASE_KWARGS: dict[str, dict[str, object]] = {
+    "detector_redundancy": {"expected_redundancy": 1},
+}
 
 
 @pytest.mark.parametrize("name, check_fn", ALL_CHECKS.items())
@@ -72,12 +89,15 @@ def test_registered_check_reports_counterexamples_on_failure(
         "probability_bounds": ErrorModel(
             set(), set(), [ErrorMechanism(0.0, frozenset(), frozenset())]
         ),
+        # A repeated target keeps the collision at warning (alone it is info).
         "duplicates": ErrorModel(
-            set(),
+            {0},
             set(),
             [
-                ErrorMechanism(0.1, frozenset(), frozenset()),
-                ErrorMechanism(0.2, frozenset(), frozenset()),
+                ErrorMechanism(
+                    0.1, frozenset({0}), frozenset(), repeated_targets=("D0",)
+                ),
+                ErrorMechanism(0.2, frozenset({0}), frozenset()),
             ],
         ),
         "correctability": ErrorModel(
@@ -103,21 +123,19 @@ def test_registered_check_reports_counterexamples_on_failure(
             set(),
             [ErrorMechanism(0.1, frozenset({0, 1, 2}), frozenset())],
         ),
-        "linear_independence": ErrorModel(
+        "observable_independence": ErrorModel(
             {0},
             {0, 1},
             [ErrorMechanism(0.1, frozenset({0}), frozenset({0, 1}))],
         ),
-        "hook_errors": ErrorModel(
-            {0, 1},
-            set(),
-            [ErrorMechanism(0.1, frozenset({0, 1}), frozenset())],
-            detector_coords={
-                0: (0.0, 0.0, 0.0),
-                1: (1.0, 0.0, 2.0),
-            },
+        # Gated on a declared family expectation (_CASE_KWARGS): redundancy 0
+        # against an expected 1.
+        "detector_redundancy": ErrorModel(
+            {0},
+            {0},
+            [ErrorMechanism(0.1, frozenset({0}), frozenset({0}))],
         ),
-        "temporal_span": ErrorModel(
+        "mechanism_time_span": ErrorModel(
             {0, 1, 2, 3},
             set(),
             [ErrorMechanism(0.1, frozenset({1, 2}), frozenset())],
@@ -145,21 +163,22 @@ def test_registered_check_reports_counterexamples_on_failure(
                 ErrorMechanism(0.1, frozenset({0}), frozenset({1})),
             ],
         ),
-        "gauge_detectors": ErrorModel(
-            {0},
-            set(),
-            [ErrorMechanism(0.5, frozenset({0}), frozenset())],
-        ),
-        "aggregate_noise_load": ErrorModel(
-            {0},
-            set(),
-            [ErrorMechanism(0.6, frozenset({0}), frozenset())],
+        # Context-free (no expected_distance): report-only mode fails on a
+        # zero-detector logical (distance 0).
+        "distance": ErrorModel(
+            set(), {0}, [ErrorMechanism(0.1, frozenset(), frozenset({0}))]
         ),
     }
-    result = check_fn(cases[name])
+    result = check_fn(
+        cases[name], **_declared_round_axis(name), **_CASE_KWARGS.get(name, {})
+    )
     assert not result.passed
     assert result.counter_example is not None
     assert result.counter_example_data is not None
+    # The declared default severity (TD:59) is what a context-free failing
+    # verdict actually carries.
+    assert result.status == "verdict"
+    assert result.severity == CHECK_SPECS[name].severity
 
 
 _HINT_CHECKS = (
@@ -167,8 +186,14 @@ _HINT_CHECKS = (
     "sensitivity",
     "duplicates",
     "correctability",
-    "hook_errors",
-    "temporal_span",
+    "mechanism_time_span",
+    # Hints added in v0.2.7.
+    "observable_coverage",
+    "probability_bounds",
+    "connectivity",
+    "mechanism_arity",
+    "boundary_symmetry",
+    "detector_redundancy",
 )
 
 
@@ -191,12 +216,15 @@ def test_registered_check_hint_contract(name: str, check_fn: Callable) -> None:
         "probability_bounds": ErrorModel(
             set(), set(), [ErrorMechanism(0.0, frozenset(), frozenset())]
         ),
+        # A repeated target keeps the collision at warning (alone it is info).
         "duplicates": ErrorModel(
-            set(),
+            {0},
             set(),
             [
-                ErrorMechanism(0.1, frozenset(), frozenset()),
-                ErrorMechanism(0.2, frozenset(), frozenset()),
+                ErrorMechanism(
+                    0.1, frozenset({0}), frozenset(), repeated_targets=("D0",)
+                ),
+                ErrorMechanism(0.2, frozenset({0}), frozenset()),
             ],
         ),
         "correctability": ErrorModel(
@@ -222,21 +250,19 @@ def test_registered_check_hint_contract(name: str, check_fn: Callable) -> None:
             set(),
             [ErrorMechanism(0.1, frozenset({0, 1, 2}), frozenset())],
         ),
-        "linear_independence": ErrorModel(
+        "observable_independence": ErrorModel(
             {0},
             {0, 1},
             [ErrorMechanism(0.1, frozenset({0}), frozenset({0, 1}))],
         ),
-        "hook_errors": ErrorModel(
-            {0, 1},
-            set(),
-            [ErrorMechanism(0.1, frozenset({0, 1}), frozenset())],
-            detector_coords={
-                0: (0.0, 0.0, 0.0),
-                1: (1.0, 0.0, 2.0),
-            },
+        # Gated on a declared family expectation (_CASE_KWARGS): redundancy 0
+        # against an expected 1.
+        "detector_redundancy": ErrorModel(
+            {0},
+            {0},
+            [ErrorMechanism(0.1, frozenset({0}), frozenset({0}))],
         ),
-        "temporal_span": ErrorModel(
+        "mechanism_time_span": ErrorModel(
             {0, 1, 2, 3},
             set(),
             [ErrorMechanism(0.1, frozenset({1, 2}), frozenset())],
@@ -264,18 +290,15 @@ def test_registered_check_hint_contract(name: str, check_fn: Callable) -> None:
                 ErrorMechanism(0.1, frozenset({0}), frozenset({1})),
             ],
         ),
-        "gauge_detectors": ErrorModel(
-            {0},
-            set(),
-            [ErrorMechanism(0.5, frozenset({0}), frozenset())],
-        ),
-        "aggregate_noise_load": ErrorModel(
-            {0},
-            set(),
-            [ErrorMechanism(0.6, frozenset({0}), frozenset())],
+        # Context-free (no expected_distance): report-only mode fails on a
+        # zero-detector logical (distance 0).
+        "distance": ErrorModel(
+            set(), {0}, [ErrorMechanism(0.1, frozenset(), frozenset({0}))]
         ),
     }
-    result = check_fn(cases[name])
+    result = check_fn(
+        cases[name], **_declared_round_axis(name), **_CASE_KWARGS.get(name, {})
+    )
     assert not result.passed
     if name in _HINT_CHECKS:
         assert result.hint is not None
@@ -312,10 +335,26 @@ def test_validate_check_signature(check_fn: Callable) -> None:
     _ALLOWED_THIRD_PARAMS = {
         "allow_erasure",
         "flag_mixed_decompositions",
-        "declared_profile",
         "allow_dependent_observables",
     }
+    # distance takes its declared target
+    # second and keyword-only search budgets (``_DISTANCE_PARAMS``).
+    _DISTANCE_PARAMS = {
+        "expected_distance",
+        "max_search_weight",
+        "method",
+        "limit",
+        "max_combinations",
+        "max_radius",
+        "max_nodes",
+        "report_ambiguity",
+        "time_budget_s",
+    }
     assert params[0].name == "model"
+    if check_fn.__name__ == "check_distance":
+        assert [p.name for p in params[1:]][0] == "expected_distance"
+        assert {p.name for p in params[1:]} <= _DISTANCE_PARAMS
+        return
     assert params[1].name in _ALLOWED_SECOND_PARAMS
     assert len(params) <= 6
     for p in params[2:]:

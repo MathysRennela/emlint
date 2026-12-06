@@ -7,10 +7,9 @@ from __future__ import annotations
 
 from hypothesis import given
 import hypothesis.strategies as st
-import pytest
 
 from emlint.checks import check_hook_errors
-from emlint.model import ErrorModel, ErrorMechanism
+from emlint.model import ErrorModel
 from helpers import _mech, _model, assert_failed
 
 # ---------------------------------------------------------------------------

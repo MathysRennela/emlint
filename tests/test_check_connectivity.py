@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import stim
+
 from hypothesis import given
 import hypothesis.strategies as st
 
-from emlint.checks import _MAX_SHOWN, check_connectivity
+from emlint.checks import check_connectivity
+from emlint.checks._common import _MAX_SHOWN
+from emlint.frontends import from_stim_dem
 from emlint.model import ErrorMechanism, ErrorModel, RepeatBlock
 from helpers import assert_failed
 
@@ -125,4 +129,86 @@ def test_isolated_detector_always_fails(n: int, p: float):
     )
     result = assert_failed(check_connectivity(model))
     assert result.severity == "warning"
-    assert f"[{n}]" in result.counter_example
+    assert result.counter_example.endswith(f": D{n}")
+
+
+_HASH_SEED_DEM = """\
+detector(3, 1, 1) D0
+detector(2, 2, 1) D1
+detector(1, 1, 3) D2
+error(0.6) D2 L0
+error(0.1) D1 ^ D2 L0
+error(0.1) D1 D0 D1 L1
+"""
+
+
+def test_component_order_is_independent_of_hash_seed():
+    """Reported components must not depend on per-process string hashing.
+
+    Components were discovered by popping from a set that contains string
+    boundary nodes, so their order varied with ``PYTHONHASHSEED``.
+    """
+    import json
+    import os
+    import subprocess
+    import sys
+
+    script = (
+        "import json, sys, stim\n"
+        "from emlint.checks import check_connectivity\n"
+        "from emlint.frontends import from_stim_dem\n"
+        "r = check_connectivity(from_stim_dem(stim.DetectorErrorModel(sys.argv[1])))\n"
+        "print(json.dumps([r.counter_example, r.counter_example_data]))\n"
+    )
+    outputs = set()
+    for seed in ("0", "1", "2", "3", "4", "5"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        proc = subprocess.run(
+            [sys.executable, "-c", script, _HASH_SEED_DEM],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        outputs.add(proc.stdout)
+    assert len(outputs) == 1, outputs
+    counter, data = json.loads(outputs.pop())
+    assert data["components"] == [[0], [1, 2]]
+    assert counter == "Component 1: D0@(3,1,1); Component 2: D1@(2,2,1) D2@(1,1,3)"
+
+
+def test_component_order_sorted_by_smallest_detector_isolated_last():
+    model = ErrorModel(
+        detectors=set(range(7)),
+        observables={0},
+        error_mechanisms=[
+            ErrorMechanism(0.1, frozenset({5, 4}), frozenset()),
+            ErrorMechanism(0.1, frozenset({3}), frozenset({0})),
+            ErrorMechanism(0.1, frozenset({1, 2}), frozenset()),
+        ],
+    )
+    result = check_connectivity(model)
+    assert_failed(result)
+    assert result.counter_example_data["components"] == [[1, 2], [3], [4, 5], [0], [6]]
+
+
+def test_vacuous_dem_is_skipped_not_failed():
+    # A noiseless DEM has no decoding graph; skipping keeps noiseless
+    # reference DEMs at exit 0.
+    model = from_stim_dem(
+        stim.DetectorErrorModel(
+            "detector D0\ndetector D1\ndetector D2\nlogical_observable L0"
+        )
+    )
+    for single in (None, False, True):
+        r = check_connectivity(model, single_decoding_graph=single)
+        assert r.status == "skipped" and not r.passed
+        assert r.severity == ("error" if single else "warning")
+        assert r.counter_example_data == {"reason": "no_error_mechanisms"}
+
+    # A DEM with a declared p = 0 mechanism is NOT vacuous.
+    p0_model = from_stim_dem(
+        stim.DetectorErrorModel("error(0) D0\ndetector D0\ndetector D1")
+    )
+    r_p0 = check_connectivity(p0_model, single_decoding_graph=True)
+    assert r_p0.status == "verdict" and not r_p0.passed
