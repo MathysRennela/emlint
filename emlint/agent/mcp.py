@@ -39,8 +39,8 @@ Scope disclosed, not hidden: the DEM layer and the opt-in circuit layer
 (``--circuit``, outside the stability promise) are exposed. The code layer runs only through the CLI
 (``emlint check --codes``); no tool here runs it. DEM results carry stable
 ``DEM*`` rule IDs and failing ones a machine-readable ``cause`` tag; circuit
-results have no rule ID yet. The ``contract`` tool says so explicitly instead
-of returning empty fields.
+results carry ``CIRC*`` rule IDs (renumberable until v0.3.0). The ``contract``
+tool says so explicitly instead of returning empty fields.
 """
 
 from __future__ import annotations
@@ -379,7 +379,7 @@ def tool_check_circuit(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def tool_list_checks(args: dict[str, Any]) -> dict[str, Any]:
-    from emlint.checks import ALL_CHECKS, DEFAULT_CHECKS
+    from emlint.checks import ALL_CHECKS, CHECK_SPECS, DEFAULT_CHECKS
     from emlint.profiles import _DETERMINISTIC_CHECKS, PROFILES
 
     checks = []
@@ -391,6 +391,8 @@ def tool_list_checks(args: dict[str, Any]) -> dict[str, Any]:
                 "summary": doc[0] if doc else "",
                 "default": name in DEFAULT_CHECKS,
                 "deterministic": name in _DETERMINISTIC_CHECKS,
+                "level": CHECK_SPECS[name].level,
+                "judges": CHECK_SPECS[name].hypothesis or CHECK_SPECS[name].consumer,
                 "profiles": sorted(
                     p for p, prof in PROFILES.items() if name in prof.enabled_checks
                 ),
@@ -431,8 +433,8 @@ def tool_contract(args: dict[str, Any]) -> dict[str, Any]:
             ),
             "results[].hint": "Remediation hypothesis, never a root-cause verdict.",
             "results[].rule_id": (
-                "Stable rule ID: DEM* for DEM checks, QEC* for code checks; "
-                "null for circuit checks."
+                "Rule ID: DEM* for DEM checks (stable), CIRC* for circuit checks "
+                "(renumberable until v0.3.0), QEC* for code checks."
             ),
             "results[].counter_example_data.cause": (
                 "Stable machine-readable cause tag on failing DEM-check results "
@@ -445,8 +447,6 @@ def tool_contract(args: dict[str, Any]) -> dict[str, Any]:
             "code": ("shipped in the CLI (emlint check --codes); no MCP tool runs it"),
         },
         "not_yet_available": {
-            "circuit_rule_ids": "Circuit checks carry no rule ID yet (CIRC* is "
-            "reserved).",
             "code_tool": "No MCP tool runs the code layer; use the CLI "
             "(emlint check --codes).",
         },

@@ -429,7 +429,7 @@ def test_pairing_tolerance_out_of_range_is_exit_3(pair, bad):
 
 
 # ---------------------------------------------------------------------------
-# --dem-option with --circuit (#311)
+# --dem-option with --circuit
 # ---------------------------------------------------------------------------
 
 _HERALDED = (
@@ -515,7 +515,7 @@ def test_circuit_dem_option_is_validated(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Representative fault: the most probable contributor (#311)
+# Representative fault: the most probable contributor
 # ---------------------------------------------------------------------------
 
 

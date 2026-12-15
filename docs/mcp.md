@@ -58,7 +58,7 @@ the directory the server starts in):
   The code layer runs only
   through the CLI (`emlint check --codes`); no MCP tool runs it. DEM results
   carry stable `DEM*` rule IDs and failing ones a `cause` tag; circuit results
-  have no rule ID yet.
+  carry `CIRC*` rule IDs (`CIRC001`–`CIRC011`, renumerable until v0.3.0).
 
 ## A session
 

@@ -1,6 +1,7 @@
 name: CI
 
-# Matrix test suite on every push to main and every PR.
+# Parallel fast checks (format, types, architecture, CLI smoke) + pytest suite
+# on every push to main and every PR.
 # Linux-only: macOS runners bill at 10x on private repos; the release workflow
 # still smoke-tests macOS before publishing a tag.
 
@@ -13,7 +14,6 @@ on:
       - "presentations/**"
       - "notes/**"
       - "benchmarks/**"
-      - "tools/**"
       - "mutants/**"
       - "**/*.md"
       - "mkdocs.yml"
@@ -24,7 +24,6 @@ on:
       - "presentations/**"
       - "notes/**"
       - "benchmarks/**"
-      - "tools/**"
       - "mutants/**"
       - "**/*.md"
       - "mkdocs.yml"
@@ -38,6 +37,74 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint-and-smoke:
+    # Fast static & CLI checks run in parallel with the full pytest suite so
+    # formatting, type, boundary, or CLI regressions fail in seconds.
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install package and test dependencies with uv
+        run: |
+          command -v uv >/dev/null 2>&1 || pip install uv
+          uv pip install --system -e ".[test,typecheck]"
+
+      - name: Check formatting with black
+        run: black --check .
+
+      - name: Check types with ty
+        run: ty check
+
+      - name: Check architecture boundaries and dev tooling
+        run: |
+          fast_tests=()
+          for t in tests/test_architecture_boundaries.py tests/test_review_packet.py; do
+            if [ -f "$t" ]; then
+              fast_tests+=("$t")
+            fi
+          done
+          if [ "${#fast_tests[@]}" -gt 0 ]; then
+            python -m pytest "${fast_tests[@]}" -W error -q
+          fi
+          if [ -f tools/check_reference_links.py ] && [ -f notes/REFERENCE_TABLE.md ]; then
+            python tools/check_reference_links.py
+          fi
+
+      - name: Check known-good DEM exits 0
+        run: emlint check examples/fixed.dem --severity error
+
+      - name: Check known-bad DEM exits 1
+        shell: bash
+        run: |
+          set +e
+          emlint check 'error(0.1) L0'
+          status=$?
+          set -e
+          test "$status" -eq 1
+
+      - name: Lint regression-corpus DEMs (non-blocking)
+        run: |
+          start=$(date +%s)
+          for dem in examples/*.dem; do
+            [ -e "$dem" ] || continue
+            echo "::group::$dem"
+            emlint check "$dem" || echo "findings in $dem (non-blocking)"
+            echo "::endgroup::"
+          done
+          end=$(date +%s)
+          echo "Total runtime: $((end-start))s"
+
   test:
     permissions:
       contents: read
@@ -62,12 +129,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
-      - name: Install package and test dependencies
-        run: pip install -e ".[test,typecheck]"
-
-      - name: Check formatting with black
-        if: matrix.python-version == '3.12'
-        run: black --check .
+      - name: Install package and test dependencies with uv
+        run: |
+          command -v uv >/dev/null 2>&1 || pip install uv
+          uv pip install --system -e ".[test]"
 
       # Parallel (-n auto) halves wall time. Coverage costs ~35% extra, so it
       # runs on push to main and in the public repo (Codecov), not on every
@@ -79,37 +144,6 @@ jobs:
           else
             python -m pytest tests/ -W error -q -m "not slow" -n auto
           fi
-
-      - name: Check types with ty
-        if: matrix.python-version == '3.12'
-        run: ty check
-
-      - name: Check known-good DEM exits 0
-        if: matrix.python-version == '3.12'
-        run: emlint check examples/fixed.dem --severity error
-
-      - name: Check known-bad DEM exits 1
-        if: matrix.python-version == '3.12'
-        shell: bash
-        run: |
-          set +e
-          emlint check 'error(0.1) L0'
-          status=$?
-          set -e
-          test "$status" -eq 1
-
-      - name: Lint regression-corpus DEMs (non-blocking)
-        if: matrix.python-version == '3.12'
-        run: |
-          start=$(date +%s)
-          for dem in examples/*.dem; do
-            [ -e "$dem" ] || continue
-            echo "::group::$dem"
-            emlint check "$dem" || echo "findings in $dem (non-blocking)"
-            echo "::endgroup::"
-          done
-          end=$(date +%s)
-          echo "Total runtime: $((end-start))s"
 
       - name: Upload coverage to Codecov
         if: github.repository == 'MathysRennela/emlint'
@@ -138,8 +172,10 @@ jobs:
           python-version: "3.10"
           cache: pip
 
-      - name: Install package and test dependencies
-        run: pip install -e ".[test]"
+      - name: Install package and test dependencies with uv
+        run: |
+          command -v uv >/dev/null 2>&1 || pip install uv
+          uv pip install --system -e ".[test]"
 
       - name: Run tests (warnings as errors)
         run: python -m pytest tests/ -W error -q -m "not slow" -n auto

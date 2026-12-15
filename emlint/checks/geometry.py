@@ -20,7 +20,16 @@ from typing import Any, Literal
 from emlint.model import ErrorModel
 from emlint.report import PropertyResult
 from emlint.checks._common import _MAX_SHOWN, _declared_detector_ids, _require_max_shown
-from emlint.checks._repeat import _repeat_local_mechanisms
+from emlint.checks._repeat import (
+    RepeatIndex,
+    RepeatLocation,
+    _format_repeat_tag,
+    _has_repeat_blocks,
+    _is_live,
+    _repeat_local_weighted_indexed,
+    _semantic_view,
+    build_repeat_index,
+)
 
 _COVERAGE_INCONCLUSIVE_RATIO = 0.5
 
@@ -85,6 +94,7 @@ class _TimeSpanRecord:
     detectors: tuple[int, ...]
     span: float
     spatial_distance: float | None
+    repeat_location: RepeatLocation | None = None
 
 
 # The two classes of mechanism_time_span, in report order.
@@ -188,6 +198,7 @@ def _local_time_span(
     round_axis: int,
     name: str,
     records: list[_TimeSpanRecord],
+    repeat_index: RepeatIndex | None = None,
 ) -> PropertyResult:
     """Flag local mechanisms spanning too many measurement rounds (``local`` class).
 
@@ -269,10 +280,16 @@ def _local_time_span(
         )
 
     violations: list[str] = []
+    violation_lines: list[str] = []
+    repeat_locs: list[RepeatLocation] = []
     examined = 0
     unexamined = 0
     any_in_scope = False
-    for mech in _repeat_local_mechanisms(model):
+    # Weighted by the flattened instances a collapsed zero-stride mechanism
+    # stands for, so the coverage ratio and disclosure match the flattened model.
+    for mech, weight, flat_idx in _repeat_local_weighted_indexed(model):
+        if not _is_live(mech):
+            continue  # a rate-0 line never fires
         detectors = sorted(mech.detectors)
         if len(detectors) < 2 or len(detectors) > max_weight:
             continue
@@ -280,7 +297,7 @@ def _local_time_span(
         coords = [model.detector_coords.get(d) for d in detectors]
         present_coords = [c for c in coords if c]
         if len(present_coords) != len(coords):
-            unexamined += 1
+            unexamined += weight
             continue
         if any(
             not all(
@@ -291,7 +308,7 @@ def _local_time_span(
             )
             for c in present_coords
         ):
-            unexamined += 1
+            unexamined += weight
             continue
         spatial_parts: list[tuple[float, ...]] = []
         times: list[float] = []
@@ -312,7 +329,7 @@ def _local_time_span(
             # not "missing" coords, so it does not count toward
             # partial-coverage inconclusiveness.
             continue
-        examined += 1
+        examined += weight
         spatials = [
             _spatial_distance(spatial_parts[i], spatial_parts[j])
             for i in range(len(spatial_parts))
@@ -327,13 +344,21 @@ def _local_time_span(
         if span > max_span:
             det_str = " ".join(f"D{d}" for d in detectors)
             max_spatial = max(s for s in spatials if s is not None)
-            violations.append(
+            loc = repeat_index.locate(flat_idx) if repeat_index is not None else None
+            tag = _format_repeat_tag(loc) if loc is not None else ""
+            if loc is not None:
+                repeat_locs.append(loc)
+            base_line = (
                 f"error({mech.probability}) {det_str} has "
                 f"spatial distance {max_spatial:g} and temporal span {span:g} "
                 f"(max allowed: {max_span})"
             )
+            violations.append(base_line)
+            violation_lines.append(base_line + tag)
             records.append(
-                _TimeSpanRecord(mech.probability, tuple(detectors), span, max_spatial)
+                _TimeSpanRecord(
+                    mech.probability, tuple(detectors), span, max_spatial, loc
+                )
             )
 
     disclosure, too_partial = _coverage_disclosure(examined, unexamined)
@@ -367,10 +392,10 @@ def _local_time_span(
                 f"Found {len(violations)} local hook error(s) "
                 f"(weights 2..{max_weight})." + disclosure
             ),
-            counter_example="; ".join(violations[:max_shown])
+            counter_example="; ".join(violation_lines[:max_shown])
             + (
-                f" (and {len(violations) - max_shown} more)"
-                if len(violations) > max_shown
+                f" (and {len(violation_lines) - max_shown} more)"
+                if len(violation_lines) > max_shown
                 else ""
             ),
             counter_example_data={
@@ -379,6 +404,11 @@ def _local_time_span(
                 "examined": examined,
                 "unexamined": unexamined,
                 "max_weight": max_weight,
+                **(
+                    {"repeat_locations": [loc.to_dict() for loc in repeat_locs]}
+                    if repeat_locs
+                    else {}
+                ),
             },
             hint=(
                 "Hypothesis: a cross-round, spatially separated mechanism can "
@@ -406,6 +436,7 @@ def _bulk_time_span(
     round_axis: int,
     name: str,
     records: list[_TimeSpanRecord],
+    repeat_index: RepeatIndex | None = None,
 ) -> PropertyResult:
     """Flag long temporal spans whose endpoints are both in the bulk (``bulk`` class).
 
@@ -476,8 +507,17 @@ def _bulk_time_span(
     # it is actually coordinated. A declared detector without coordinates that
     # never appears in a mechanism must not be able to move that boundary later
     # by gaining a coordinate (soundness under missing coordinates).
-    local_mechs = list(_repeat_local_mechanisms(model))
-    declared_detectors = _declared_detector_ids(model, local_mechs)
+    every_weighted = list(_repeat_local_weighted_indexed(model))
+    # The detector universe includes detectors only dead lines touch; the
+    # spans are judged on live lines only (a rate-0 line never fires).
+    declared_detectors = _declared_detector_ids(
+        model, [m for m, _, _ in every_weighted]
+    )
+    local_weighted = [
+        (mech, weight, flat_idx)
+        for mech, weight, flat_idx in every_weighted
+        if _is_live(mech)
+    ]
     uncoordinated_boundary = [
         d
         for d in sorted(declared_detectors)
@@ -552,28 +592,36 @@ def _bulk_time_span(
         if 0 <= idx < len(c):
             round_time[detector] = c[idx]
     violations: list[str] = []
+    violation_lines: list[str] = []
+    repeat_locs: list[RepeatLocation] = []
     examined = 0
     unexamined = 0
-    for mech in local_mechs:
+    for mech, weight, flat_idx in local_weighted:
         if len(mech.detectors) < 2:
             continue  # no span is possible for a single-detector mechanism
         mech_times = [round_time[d] for d in mech.detectors if d in round_time]
         if len(mech_times) != len(mech.detectors):
-            unexamined += 1
+            unexamined += weight
             continue
-        examined += 1
+        examined += weight
         if any(t <= boundary_min or t >= boundary_max for t in mech_times):
             continue
         span = max(mech_times) - min(mech_times)
         if span > max_span:
             detectors = " ".join(f"D{d}" for d in sorted(mech.detectors))
-            violations.append(
+            loc = repeat_index.locate(flat_idx) if repeat_index is not None else None
+            tag = _format_repeat_tag(loc) if loc is not None else ""
+            if loc is not None:
+                repeat_locs.append(loc)
+            base_line = (
                 f"error({mech.probability}) {detectors} has bulk temporal "
                 f"span {span:g} (max allowed: {max_span})"
             )
+            violations.append(base_line)
+            violation_lines.append(base_line + tag)
             records.append(
                 _TimeSpanRecord(
-                    mech.probability, tuple(sorted(mech.detectors)), span, None
+                    mech.probability, tuple(sorted(mech.detectors)), span, None, loc
                 )
             )
 
@@ -587,10 +635,10 @@ def _bulk_time_span(
                 f"Found {len(violations)} bulk mechanism(s) with excessive temporal span."
                 + disclosure
             ),
-            counter_example="; ".join(violations[:max_shown])
+            counter_example="; ".join(violation_lines[:max_shown])
             + (
-                f" (and {len(violations) - max_shown} more)"
-                if len(violations) > max_shown
+                f" (and {len(violation_lines) - max_shown} more)"
+                if len(violation_lines) > max_shown
                 else ""
             ),
             counter_example_data={
@@ -598,6 +646,11 @@ def _bulk_time_span(
                 "mechanisms": violations,
                 "examined": examined,
                 "unexamined": unexamined,
+                **(
+                    {"repeat_locations": [loc.to_dict() for loc in repeat_locs]}
+                    if repeat_locs
+                    else {}
+                ),
             },
             hint=(
                 "Hypothesis: a bulk mechanism spanning too many rounds can "
@@ -647,18 +700,31 @@ def _merge_time_span_results(
             key = (rec.probability, rec.detectors)
             counts[key] = counts.get(key, 0) + 1
             entry = merged.setdefault(
-                key, {"classes": [], "span": rec.span, "spatial": None, "count": 0}
+                key,
+                {
+                    "classes": [],
+                    "span": rec.span,
+                    "spatial": None,
+                    "count": 0,
+                    "locations_by_class": {},
+                },
             )
             if cls not in entry["classes"]:
                 entry["classes"].append(cls)
             if rec.spatial_distance is not None:
                 entry["spatial"] = rec.spatial_distance
+            if rec.repeat_location is not None:
+                entry["locations_by_class"].setdefault(cls, []).append(
+                    rec.repeat_location
+                )
         for key, count in counts.items():
             merged[key]["count"] = max(merged[key]["count"], count)
 
     if merged:
         lines: list[str] = []
+        display_lines: list[str] = []
         classification: list[dict[str, Any]] = []
+        merged_locs: list[dict[str, list[int]]] = []
         for (probability, detectors), entry in merged.items():
             mech = f"error({probability}) " + " ".join(f"D{d}" for d in detectors)
             extra = (
@@ -666,26 +732,36 @@ def _merge_time_span_results(
                 if entry["spatial"] is not None
                 else ""
             )
-            line = (
-                f"{mech} has temporal span {entry['span']:g} "
-                f"(max allowed: {max_span}) [{', '.join(entry['classes'])}{extra}]"
+            locs_by_class: dict[str, list[RepeatLocation]] = entry["locations_by_class"]
+            locs: list[RepeatLocation] = max(
+                locs_by_class.values(), key=len, default=[]
             )
-            for _ in range(entry["count"]):
-                lines.append(line)
-                classification.append(
-                    {
-                        "mechanism": mech,
-                        "classes": list(entry["classes"]),
-                        "temporal_span": entry["span"],
-                        "spatial_distance": entry["spatial"],
-                    }
+            for i in range(entry["count"]):
+                loc = locs[i] if i < len(locs) else (locs[0] if locs else None)
+                tag = _format_repeat_tag(loc) if loc is not None else ""
+                base_line = (
+                    f"{mech} has temporal span {entry['span']:g} "
+                    f"(max allowed: {max_span}) [{', '.join(entry['classes'])}{extra}]"
                 )
+                lines.append(base_line)
+                display_lines.append(base_line + tag)
+                item: dict[str, Any] = {
+                    "mechanism": mech,
+                    "classes": list(entry["classes"]),
+                    "temporal_span": entry["span"],
+                    "spatial_distance": entry["spatial"],
+                }
+                if loc is not None:
+                    loc_dict = loc.to_dict()
+                    item["repeat_location"] = loc_dict
+                    merged_locs.append(loc_dict)
+                classification.append(item)
         both = sum(1 for c in classification if len(c["classes"]) == 2)
         local = sum(1 for c in classification if c["classes"] == ["local"])
         bulk = sum(1 for c in classification if c["classes"] == ["bulk"])
-        counter = "; ".join(lines[:max_shown])
-        if len(lines) > max_shown:
-            counter += f" (and {len(lines) - max_shown} more)"
+        counter = "; ".join(display_lines[:max_shown])
+        if len(display_lines) > max_shown:
+            counter += f" (and {len(display_lines) - max_shown} more)"
         unrun_classes = sorted(
             cls for cls, res in results.items() if res.status != "verdict"
         )
@@ -718,6 +794,7 @@ def _merge_time_span_results(
                 "classification": classification,
                 "classes": sub_data,
                 "round_axis": round_axis,
+                **({"repeat_locations": merged_locs} if merged_locs else {}),
             },
             hint=(
                 "Hypothesis: a local mechanism spanning several rounds can "
@@ -763,6 +840,8 @@ def _mechanism_time_span(
     max_shown: int,
     round_axis: int | None,
     classes: tuple[str, ...],
+    *,
+    source_model: ErrorModel | None = None,
 ) -> PropertyResult:
     """Run the requested time-span classes and merge them (see the public check)."""
     _require_max_shown(max_shown)
@@ -827,6 +906,10 @@ def _mechanism_time_span(
                 "coordinate_dimensions": coord_dims,
             },
         )
+    orig_model = model if source_model is None else source_model
+    repeat_index = (
+        build_repeat_index(orig_model) if _has_repeat_blocks(orig_model) else None
+    )
     records: dict[str, list[_TimeSpanRecord]] = {cls: [] for cls in classes}
     results: dict[str, PropertyResult] = {}
     if "local" in classes:
@@ -839,10 +922,17 @@ def _mechanism_time_span(
             round_axis,
             name,
             records["local"],
+            repeat_index=repeat_index,
         )
     if "bulk" in classes:
         results["bulk"] = _bulk_time_span(
-            model, max_span, max_shown, round_axis, name, records["bulk"]
+            model,
+            max_span,
+            max_shown,
+            round_axis,
+            name,
+            records["bulk"],
+            repeat_index=repeat_index,
         )
     if len(results) == 1:
         # A deprecated alias (hook_errors, temporal_span) selects one class:
@@ -900,6 +990,8 @@ def check_mechanism_time_span(
         on intermediate construction states or coordinate-transformed DEMs
         where ``round_axis`` or spatial units no longer reflect physical rounds.
     """
+    orig_model = model
+    model = _semantic_view(model)
     return _mechanism_time_span(
         model,
         max_span,
@@ -908,6 +1000,7 @@ def check_mechanism_time_span(
         max_shown,
         round_axis,
         _TIME_SPAN_CLASSES,
+        source_model=orig_model,
     )
 
 

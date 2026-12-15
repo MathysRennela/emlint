@@ -61,17 +61,18 @@ def test_profile_restricts_battery_to_enabled_checks():
     detectability = next(r for r in report.results if r.name == "detectability")
     assert detectability.status == "inconclusive"
     assert not detectability.passed
-    # boundary_symmetry is an input skip (one observable), not a profile skip.
     assert all(
-        r.status == "verdict"
-        for r in report.results
-        if r.name not in {"detectability", "boundary_symmetry"}
+        r.status == "verdict" for r in report.results if r.name != "detectability"
     )
-    boundary = [r for r in report.results if r.name == "boundary_symmetry"]
-    assert all(
-        r.status == "skipped" and r.counter_example_data == {"num_observables": 1}
-        for r in boundary
-    )
+
+
+def test_boundary_symmetry_is_only_in_graphlike_profiles():
+    # boundary_symmetry is only in the graphlike profile (and its deprecated
+    # alias).
+    with_check = {
+        name for name, p in PROFILES.items() if "boundary_symmetry" in p.enabled_checks
+    }
+    assert with_check == {"graphlike", "graphlike-decoder"}
 
 
 def test_graphlike_decoder_alias_retained_for_v024_compatibility():
@@ -540,7 +541,7 @@ def test_legacy_time_span_function_says_its_default_axis_is_not_applied():
 
 
 def test_override_at_or_above_effective_severity_is_not_a_downgrade():
-    """#309: a downgrade is judged against the effective severity."""
+    """A downgrade is judged against the effective severity."""
     validate_severity_override("connectivity", "warning")  # base warning
     with pytest.raises(ValueError, match="from warning to info"):
         validate_severity_override("connectivity", "info")
@@ -558,7 +559,7 @@ def test_graphlike_decoder_is_a_declared_deprecated_alias():
 
 
 def test_library_check_forwards_single_decoding_graph():
-    """#309: the declared key reaches connectivity without a profile."""
+    """The declared key reaches connectivity without a profile."""
     dem = "error(0.1) D0 L0\nerror(0.1) D1\n"
     report = emlint.check(
         dem,

@@ -2,7 +2,7 @@
 
 Provides the single validated contract for ``--context`` / ``[tool.emlint.context]``
 and ``ErrorModel`` provenance/calibration metadata shared across single-DEM
-checks and ``emlint[circuits]``.
+checks and the circuit layer (``emlint.circuits``).
 
 Invalid keys or types fail loudly with ``ValueError`` (exit code ``3`` in the
 CLI) rather than being silently ignored.

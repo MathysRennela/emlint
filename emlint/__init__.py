@@ -13,6 +13,7 @@ it:
 - ``report``: ``PropertyResult``, ``Report`` and the text, JSON and SARIF
   formatters.
 - ``relate``: comparing a DEM with the reference DEM of a circuit.
+- ``equiv``: comparing two DEMs on the four-level ladder (``emlint/equiv/``).
 - ``witness``: verifying a claimed logical-fault witness.
 - ``testing``: assertion helpers for test suites.
 - ``cli``: the ``emlint`` command.
@@ -58,6 +59,7 @@ from emlint.model import (
     RepeatBlock,
 )
 from emlint.report import CheckFn, PropertyResult, Report, format_json, format_text
+from emlint.equiv.ladder import equiv
 from emlint.relate import RELATION_PREDICATES, RelationPredicateFn, relate
 from emlint.profiles import ContextValue, Profile
 from emlint.witness import WitnessResult, verify_witness
@@ -260,6 +262,7 @@ __all__ = [
     "format_json",
     "format_text",
     "parse_context",
+    "equiv",
     "relate",
     "verify_witness",
 ]

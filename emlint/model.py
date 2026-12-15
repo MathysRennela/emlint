@@ -23,6 +23,8 @@ def _validate_exact_int(value: object, label: str) -> None:
 def _validate_ids(values: Collection[object], label: str) -> None:
     """Require every identifier in a collection to be a non-negative integer."""
     for value in values:
+        if type(value) is int and value >= 0:
+            continue
         _validate_exact_int(value, f"{label} ID")
         if isinstance(value, int) and value < 0:
             raise ValueError(f"{label} ID must be non-negative")
@@ -292,48 +294,60 @@ class ErrorModel:
         normalize_allowed_rates(self.allowed_rates)
 
         def validate_item(item: ErrorMechanism | RepeatBlock, path: str) -> None:
-            if isinstance(item, ErrorMechanism):
-                if isinstance(item.probability, bool) or not isinstance(
-                    item.probability, (int, float)
+            if type(item) is ErrorMechanism or isinstance(item, ErrorMechanism):
+                prob = item.probability
+                if type(prob) is not float and (
+                    isinstance(prob, bool) or not isinstance(prob, (int, float))
                 ):
                     raise TypeError(f"{path} probability must be numeric")
                 _validate_ids(item.detectors, f"{path} detector")
-                _validate_ids(item.observables, f"{path} observable")
-                if not isinstance(item.decomposition_hints, tuple):
+                if item.observables:
+                    _validate_ids(item.observables, f"{path} observable")
+                hints = item.decomposition_hints
+                if type(hints) is not tuple:
                     raise TypeError(f"{path} decomposition_hints must be a tuple")
-                for ci, (cdets, cobs) in enumerate(item.decomposition_hints):
-                    _validate_ids(cdets, f"{path} decomposition_hints[{ci}] detector")
-                    _validate_ids(cobs, f"{path} decomposition_hints[{ci}] observable")
-                if not isinstance(item.repeated_targets, tuple):
-                    raise TypeError(f"{path} repeated_targets must be a tuple")
-                for ri, label in enumerate(item.repeated_targets):
-                    if not isinstance(label, str):
-                        raise TypeError(
-                            f"{path} repeated_targets[{ri}] must be a string"
+                if hints:
+                    for ci, (cdets, cobs) in enumerate(hints):
+                        _validate_ids(
+                            cdets, f"{path} decomposition_hints[{ci}] detector"
                         )
-                    _validate_target_label(label, f"{path} repeated_targets[{ri}]")
-                if not isinstance(item.component_detector_target_counts, tuple):
+                        if cobs:
+                            _validate_ids(
+                                cobs, f"{path} decomposition_hints[{ci}] observable"
+                            )
+                rep = item.repeated_targets
+                if type(rep) is not tuple:
+                    raise TypeError(f"{path} repeated_targets must be a tuple")
+                if rep:
+                    for ri, label in enumerate(rep):
+                        if not isinstance(label, str):
+                            raise TypeError(
+                                f"{path} repeated_targets[{ri}] must be a string"
+                            )
+                        _validate_target_label(label, f"{path} repeated_targets[{ri}]")
+                counts = item.component_detector_target_counts
+                if type(counts) is not tuple:
                     raise TypeError(
                         f"{path} component_detector_target_counts must be a tuple"
                     )
-                for ci, count in enumerate(item.component_detector_target_counts):
-                    _validate_exact_int(
-                        count, f"{path} component_detector_target_counts[{ci}]"
-                    )
-                    if count < 0:
-                        raise ValueError(
-                            f"{path} component_detector_target_counts[{ci}] "
-                            "must be non-negative"
+                if counts:
+                    for ci, count in enumerate(counts):
+                        if type(count) is int and count >= 0:
+                            continue
+                        _validate_exact_int(
+                            count, f"{path} component_detector_target_counts[{ci}]"
                         )
-                expected_count = len(item.decomposition_hints) or 1
-                if (
-                    item.component_detector_target_counts
-                    and len(item.component_detector_target_counts) != expected_count
-                ):
-                    raise ValueError(
-                        f"{path} component_detector_target_counts must have "
-                        f"{expected_count} entries"
-                    )
+                        if count < 0:
+                            raise ValueError(
+                                f"{path} component_detector_target_counts[{ci}] "
+                                "must be non-negative"
+                            )
+                    expected_count = len(hints) or 1
+                    if len(counts) != expected_count:
+                        raise ValueError(
+                            f"{path} component_detector_target_counts must have "
+                            f"{expected_count} entries"
+                        )
                 return
             if not isinstance(item, RepeatBlock):
                 raise TypeError(f"{path} must be an ErrorMechanism or RepeatBlock")
@@ -391,10 +405,13 @@ class ErrorModel:
         ) -> Iterator[ErrorMechanism]:
             for item in items:
                 if isinstance(item, ErrorMechanism):
-                    validate_shifted_ids(
-                        item.detectors, scope_offset, "absolute detector"
-                    )
-                    yield item.shifted(scope_offset)
+                    if scope_offset:
+                        validate_shifted_ids(
+                            item.detectors, scope_offset, "absolute detector"
+                        )
+                        yield item.shifted(scope_offset)
+                    else:
+                        yield item
                 elif isinstance(item, RepeatBlock):
                     for k in range(item.count):
                         yield from walk(

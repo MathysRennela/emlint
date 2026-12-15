@@ -1,12 +1,13 @@
 # CLI reference
 
-This page documents the emlint command-line interface (CLI) of v0.2.7. The
-`emlint` program has three commands, and a second program serves coding
+This page documents the emlint command-line interface (CLI) of v0.2.8. The
+`emlint` program has four commands, and a second program serves coding
 agents:
 
 | Command | What it does |
 |---|---|
 | [`emlint check`](#command) | Lint detector error models (DEMs). Also lints Stim circuits (`--circuit`, opt-in) and stabilizer code specifications (`--codes`). |
+| [`emlint equiv`](#emlint-equiv) | Compare two DEMs on the five-level equivalence ladder (`identical`, `same-mechanisms`, `same-decomposition`, `equivalent`, `close`). |
 | [`emlint relate`](#emlint-relate) | Compare a DEM with the reference DEM that Stim derives from a circuit. |
 | [`emlint verify-witness`](#emlint-verify-witness) | Check that a list of mechanisms forms an undetectable logical fault. |
 | [`emlint-mcp`](#emlint-mcp) | Model Context Protocol (MCP) server for coding agents, and agent-skill installer. |
@@ -52,6 +53,16 @@ no about one claim rather than a lint report:
 | `3` | Invalid input: the model could not be read or parsed, the indices are malformed, out of range or repeated, or the options are incompatible (`--decompose-errors` with a DEM input), or the command line is wrong. |
 
 `2` is not used by `emlint verify-witness`.
+
+`emlint equiv` also answers yes or no, for the level that `--require` names:
+
+| Code | Meaning |
+|---:|---|
+| `0` | The required level holds. |
+| `1` | The required level fails or is `inconclusive`, or `--search-relabelling` was given. |
+| `3` | Invalid input: an unreadable or unparseable DEM, a malformed map file, a rate outside `[0, 1]`, a negative threshold, or a wrong command line. |
+
+`2` is not used by `emlint equiv`: an undecided comparison never passes a gate.
 
 ## Command
 
@@ -144,6 +155,7 @@ traceback; the exit code is still the report's.
 --profile NAME
 --context KEY=VALUE
 --circuit
+--circuit-contracts FILE
 --codes
 --localize CIRCUIT
 --dem-option KEY=VALUE
@@ -196,12 +208,11 @@ passing report shows the assumptions it was produced under.
 - `--allow-severity-downgrade` lets `severity_overrides` in `pyproject.toml`
   set a check below its effective severity, for example a deterministic
   (`error`) check to `warning`, which turns exit code `1` into `2`. The
-  effective severity is the selected profile's override when it has one
-  (`strict-dem` raises `connectivity` to `error`), else the check's own
-  severity, and a declared `single_decoding_graph = true` raises
-  `connectivity` to `error` too. So `connectivity = "warning"` is a downgrade
-  under `strict-dem` or with `single_decoding_graph = true`, and not
-  otherwise. It is off by default.
+  effective severity is the selected profile's override when it has one,
+  else the check's own severity, and a declared
+  `single_decoding_graph = true` raises `connectivity` to `error`. So
+  `connectivity = "warning"` is a downgrade with
+  `single_decoding_graph = true`, and not otherwise. It is off by default.
 
 **Substrate cascade.** When one of the four basic checks (`detectability`,
 `observable_coverage`, `probability_bounds`, `connectivity`) fails at `error`
@@ -220,10 +231,10 @@ it is never silently dropped.
 
 | Profile | For | Adds to the default checks | Leaves out | Also |
 |---|---|---|---|---|
-| `strict-dem` | Ordinary compiled DEMs assumed to be one decoding graph. | `boundary_symmetry` | `detector_redundancy`, `mechanism_time_span`, `observable_independence` | `detectability` needs `circuit_role` and `complete_syndrome` context; `connectivity` is raised to `error`. |
+| `strict-dem` | Ordinary compiled DEMs assumed to be one decoding graph. | none | `detector_redundancy`, `mechanism_time_span`, `observable_independence` | `detectability` needs `circuit_role` and `complete_syndrome` context; `connectivity` stays a `warning` unless the run declares `single_decoding_graph=true`. |
 | `graphlike` | DEMs decoded by a graphlike matcher. | `boundary_symmetry`, `mechanism_arity` | `mechanism_time_span`, `null_mechanism` | |
-| `surface-code` | Circuit-level surface-code DEMs (named `surface-code-circuit` before 0.2.7). | `boundary_symmetry` | `detector_redundancy`, `null_mechanism`, `observable_independence` | `mechanism_time_span` is skipped unless `round_axis` is declared. |
-| `subsystem-code` | Subsystem-code DEMs. | `boundary_symmetry` | `connectivity` (not meaningful for codes with several components), `detector_redundancy`, `high_probability_mechanisms`, `mechanism_time_span`, `null_mechanism`, `observable_independence` | `correctability` needs `circuit_role` context. |
+| `surface-code` | Circuit-level surface-code DEMs (named `surface-code-circuit` before 0.2.7). | none | `detector_redundancy`, `null_mechanism`, `observable_independence` | `mechanism_time_span` is skipped unless `round_axis` is declared. |
+| `subsystem-code` | Subsystem-code DEMs. | none | `connectivity` (not meaningful for codes with several components), `detector_redundancy`, `high_probability_mechanisms`, `mechanism_time_span`, `null_mechanism`, `observable_independence` | `correctability` needs `circuit_role` context. |
 | `graphlike-decoder` | Deprecated alias of `graphlike`. | `boundary_symmetry`, `mechanism_arity` | `mechanism_time_span`, `null_mechanism` | |
 
 Circuit-level profiles add opt-in circuit checks under `emlint check
@@ -244,10 +255,11 @@ With `deltakit_stim` installed, `--circuit` also reads Deltakit-Stim circuits
 Stim cannot parse them. Circuit checks that need a plain Stim circuit report
 `skipped` on such a file; without the package it exits `3`.
 
-From the command line, `noise_model_intent` and `fault_propagation_weight`
-report `skipped`: the CLI has no option that supplies their expected noise
-profile or gadget contract; call them from Python to pass one. Selecting a
-circuit check that a circuit-level profile does not enable exits `3`.
+From the command line, `noise_model_intent`, `fault_propagation_weight` and
+`logical_action` report `skipped` unless their declarations are supplied via
+[`--circuit-contracts FILE`](#circuit-intent-contracts-circuit-contracts) (or
+passed as Python keyword arguments). Selecting a circuit check that a
+circuit-level profile does not enable exits `3`.
 
 An unknown profile, including `--profile ""`, exits `3`. Selecting the
 deprecated `graphlike-decoder` prints a note on standard error naming
@@ -277,8 +289,8 @@ keys:
   `detector_redundancy` needs.
 - `max_load=P`: turns on the load finding of `high_probability_mechanisms`.
 - `single_decoding_graph=true|false`: `true` makes a disconnected
-  `connectivity` graph an `error`, with or without `--profile strict-dem`;
-  `false` behaves as undeclared.
+  `connectivity` graph an `error`, with or without a profile; `false`
+  behaves as undeclared.
 
 Declaring `circuit_role`, or choosing a profile, turns on applicability
 enforcement. A check whose required context is absent, or whose domain does
@@ -318,6 +330,46 @@ non-deterministic detector fails `circuit_dem_lowering` at `error`; with
 at `error`. The guarantee holds only when that check runs: a `--check` or
 `--only` selection without it exits `0` on such a circuit. The options used are
 recorded in the report as the `dem_options` context stamp.
+
+<a id="circuit-contracts"></a>**Circuit contracts.** Three opt-in circuit
+checks decide nothing without a declaration of what the circuit is meant to
+do: `noise_model_intent` (the noise per gate class), `fault_propagation_weight`
+(the weight a single fault may leave on the data qubits) and `logical_action`
+(the logical gate). `--circuit-contracts FILE` reads those declarations from a
+TOML file, or a JSON file when the name ends in `.json`. Each table is named
+after its check and holds the keyword arguments the Python function takes:
+
+```toml
+[noise_model_intent.expected_noise]
+2q = [["DEPOLARIZE2", 0.001]]
+1q = [["DEPOLARIZE1", 0.001]]
+meas = [["FLIP", 0.001]]
+reset = [["FLIP", 0.001]]
+before_round = [["DEPOLARIZE1", 0.001]]   # optional; idle omitted = unconstrained
+
+[fault_propagation_weight.gadget_contract]
+data_qubits = [0, 1, 2]
+max_weight = 1
+pauli = "any"                 # optional: any, X or Z
+stabilizers = ["Z0*Z1"]       # optional
+output_tick = 3               # optional
+
+[logical_action]
+stabilizers = ["Z0*Z1"]       # optional
+[logical_action.declared_action]
+X0 = "X0*X1"
+"Z0*Z1" = "Z1"
+```
+
+```bash
+emlint check --circuit memory.stim --profile surface-code-circuit --circuit-contracts contracts.toml
+```
+
+The file is validated before any target is linted. An unknown table or key,
+a malformed value, or a table for a check the run does not select (by
+`--check`/`--only` or a profile) exits `3`, so a declaration is never silently
+unused. A declaration is the caller's: a check passes when the circuit matches
+it, even if the declaration itself is wrong.
 
 ### Code layer (`--codes`)
 
@@ -494,8 +546,19 @@ Without `relation_intent`, the three support checks are `inconclusive` and
 tolerance is absolute, `1e-6`; the Python API `relate()` takes
 `probability_tolerance` and `probability_tolerance_mode` (`absolute` or
 `relative`; the tolerance must lie in [0, 1)). A relative tolerance is a
-heuristic: no error bound is derived for it. Only shared signatures are
-compared; a signature present on one side only is the support checks' concern.
+heuristic: no error bound is derived for it. Under the absolute default, a
+signature within `1e-6` also fails when its relative deviation exceeds `1e-6`:
+a rate bug proportional to `p` differs by about `p²` in absolute terms and
+would otherwise pass at realistic `p`. Every result states the largest
+relative deviation. Passing a looser absolute `probability_tolerance` turns
+the relative criterion off, and the result says so. A DEM printed with fewer
+digits than Stim can exceed it from rounding alone; rerun with
+`probability_tolerance_mode="relative"` and a looser tolerance to tell
+rounding from a bug. Only shared signatures are compared; a signature present
+on one side only is the support checks' concern. A signature on one side only
+whose merged probability is at most `1e-15` (an `error(0)` line, for example)
+changes no distribution: the support checks list it in their message and do not
+fail on it; a negative or `NaN` rate is never ignored.
 Under the other intents a DEM whose probabilities differ from the circuit's
 can pass, and every report says so: the text output prints
 `[probabilities not compared]` with the reason, and JSON and SARIF carry
@@ -521,7 +584,12 @@ Options:
 - `--decompose-errors` / `--no-decompose-errors`,
   `--approximate-disjoint-errors` / `--no-approximate-disjoint-errors`,
   `--flatten-loops` / `--no-flatten-loops`: the options used to derive the
-  reference DEM. All three default to on. The report records them under
+  reference DEM. `--decompose-errors` defaults to off (`^` hints are never
+  compared, and many qLDPC circuits cannot be decomposed); the other two
+  default to on. With `--decompose-errors`, a circuit Stim cannot decompose
+  makes all four checks `inconclusive` (exit `2`) with Stim's message; a
+  circuit with no reference DEM at all (for example non-deterministic
+  detectors) exits `3`. The report records the options under
   `diagnostics.reference_derivation`.
 
 `format`, `severity` and `context` can also come from `[tool.emlint]`. Exit
@@ -531,6 +599,150 @@ DEM or circuit exits `3`.
 ```bash
 emlint relate memory.dem memory.stim --context relation_intent=derived
 ```
+
+## `emlint equiv`
+
+```bash
+emlint equiv before.dem after.dem [--require LEVEL] [--map FILE]
+             [--tolerance T] [--search-relabelling]
+             [--format text|json]
+```
+
+Compares two DEMs. **Provisional in this release:** its flags and JSON fields
+are outside the [stability promise](stability.md), and it has no MCP tool or
+SARIF output yet.
+
+**The relation.** Two DEMs are *equivalent* when Stim's sampler gives
+identically distributed detector and observable records for both, so no
+decoder with fixed settings, logical error rate or detection statistic can
+tell them apart. For rates below `1/2` that holds exactly when they declare the
+same detectors and observables and have the same *normal form*: one class per
+nonempty set of targets that a line flips (targets written an odd number of
+times), with the rates of its lines combined by exclusive-or (XOR), and classes
+of rate 0 dropped. `REPEAT` blocks are unrolled first; only `identical` also
+compares them.
+
+**The ladder, always shown in full.** Each level is computed on its own:
+
+| Level | Holds when | Who needs it |
+|---|---|---|
+| `identical` | the same `REPEAT` structure (nesting, counts, `shift_detectors` strides) and the same unrolled mechanism sequence, in order, `^` components included, rates equal | tools that cite mechanism positions or loop structure |
+| `same-mechanisms` | the same multiset of mechanisms, `^` components included, rates equal | decoders that rebuild their graph from the mechanism list |
+| `same-decomposition` | `equivalent`, and every normal-form class has the same set of `^` decompositions in both DEMs | decoders that build their graph from the `^` components, such as matching decoders, when lines may be split or merged |
+| `equivalent` (default) | the same normal form: the same classes, and per class `\|p_A - p_B\| ≤ 64 · 2⁻⁵³ · max(p_A, p_B)` | anything that only samples, and any decoder with fixed settings |
+| `close` | normal forms within `--tolerance` | rounded rates, comparisons across implementations |
+
+Every level also needs the same declared detectors and observables.
+`identical` and `same-mechanisms` compare rates exactly, so each implies
+`same-decomposition`, which implies `equivalent`. `--tolerance` defaults to `1e-6`, the default of `emlint
+relate`. `--require` changes only the exit code.
+
+**Also reported.**
+
+- Side invariants: equal detector and observable sets, equal coordinates and
+  `^` agreement. Coordinates and `^` never decide `equivalent`.
+- The diagnostic diff: the first differing positions, mechanism groups or
+  normal-form classes of each level that does not hold.
+- The bound: the total-variation distance between the two record
+  distributions is at most `1 - Π(1 - d_i) ≤ Σ d_i`, where `d_i` are the
+  normal-form rate differences: each class flips independently, so the two
+  models can be sampled together so that they differ on class `i` with
+  probability `d_i`, and the records differ only if some class does. So is
+  the difference in logical error rate of any decoder with fixed settings.
+  When the declared detectors or observables differ, the records have
+  different shapes and the bound is `1`. It is also `1` when either model
+  holds a DEM instruction that was not parsed, which can change the
+  distribution arbitrarily. Both values are computed from the
+  exact rate differences and
+  rounded up, so they never understate the exact bound.
+- Class metrics (`class_metrics` in JSON), the two metrics of the DEMVal
+  oracle of J. Luo and Y. Suzuki
+  ([arXiv:2611.20501](https://arxiv.org/abs/2611.20501)): `unshared`, the number of
+  normal-form classes present on one side only with rate above `1e-15`, and
+  `max_relative_deviation`, the largest relative rate difference
+  `|p - q| / max(p, q)` on shared classes.
+
+**Exact arithmetic and the rounding band.** Each DEM's lines are folded
+exactly, in rational arithmetic on the rates as written, so the comparison
+adds no rounding of its own. `equivalent` allows a relative band of
+`64 · 2⁻⁵³` (about `7.1e-15`) per class for a producer computing one rate by
+different floating-point paths: Stim's `decompose_errors=False` and `True`
+renderings of one circuit differ by up to 7.6 units of rounding (EMPIRICAL:
+142 generated circuits, Stim 1.16.0), and the band leaves 8x headroom. The
+band never applies to whether a class is present. A pass that uses it says
+so, in the text and in the JSON (`band.used`), next to the total-variation
+bound. It is not a tolerance you set: for that, use `close`.
+
+**Rates of 1/2 and above.** There the normal form no longer determines the
+distribution. Equal normal forms still prove equivalence. Unequal ones give
+`inconclusive`, unless the probability that one detector or observable flips
+differs between the two DEMs (each class flips independently, so that
+probability is `(1 - Π(1 - 2p)) / 2` over the classes containing it, at any
+rate) by more than the producer-rounding band: then the distributions differ
+and `equivalent` fails.
+
+**Size limit.** Above a limit on the error lines and detector or observable
+declarations after unrolling `REPEAT` blocks (counted from the repeat counts,
+without unrolling) in either DEM, every level is `inconclusive` and nothing is
+compared. The limit follows the time budget: the budget divided by an estimated
+40 µs per mechanism (250,000 for the default 10 seconds), at most 1,000,000, and
+1,000,000 with no budget; the reason names the budget that would allow the
+input. Loading and validation always run to completion, so a larger input could
+not finish within the budget. The estimate is conservative on the machines
+measured (about 32 µs), not a guarantee; the report gives both sizes, and `side_invariants`, `bound` and
+`class_metrics` are empty. Invalid rates are still rejected (exit `3`)
+whatever the size. A few-line DEM with a large `REPEAT`
+count would otherwise take minutes and gigabytes to unroll.
+
+**Time budget.** `--time-budget SECONDS` (Python: `time_budget_s`, default 10
+seconds; `None` in Python for no budget) bounds the comparison's wall-clock
+time. When it runs out, every level is `inconclusive` (exit `1`) and the
+report gives only the reason; nothing is decided, so an expired budget is never
+a pass. Comparisons grow about linearly with the number of mechanisms (about
+12 s for 111,000 mechanisms on one core), so pass a larger budget for large
+inputs; a larger budget also raises the size limit. The deadline is checked
+between steps and every few thousand mechanisms: a step in progress finishes
+first. Invalid input is rejected
+(exit `3`) whatever the budget.
+
+**Relabelling.** Detector and observable labels are compared as written. A
+rewrite that renumbers them needs a declared map, `--map FILE`, which sends
+labels of the second DEM to labels of the first; unmapped labels keep their
+index:
+
+```json
+{"detectors": {"0": 1, "1": 0}, "observables": {}}
+```
+
+An undeclared relabelling is never guessed. `--search-relabelling` runs a
+bounded search for one (graph isomorphism, so it can be slow and may report
+`inconclusive`) and prints the map it finds, but the command then always exits
+`1`: declare the map to make the comparison count.
+
+**Limits.**
+
+- **Decoders rebuilt from the model.** `equivalent` covers the sampled
+  distribution, so any decoder with fixed settings. A decoder that rebuilds
+  itself from each DEM's mechanism list, `^` hints included, is covered only by
+  `same-mechanisms`. This matters in practice: a rate-conversion bug that kept
+  every rate within `1e-6` but changed the `^` decomposition made a matching
+  decoder rebuilt from the buggy DEM fail 2.6 to 3.4 times as often while
+  `close` held. The report adds a note saying so whenever the decomposition
+  differs (`decomposition_agrees` is `no`), or `equivalent` or `close` holds
+  while `same-mechanisms` does not.
+- **Scope.** A regression check within one pipeline with stable detector
+  numbering, and for passes that rewrite DEMs. It compares two DEMs, not two
+  circuits, and it says nothing about code distance.
+- **Cost.** Linear in the size of the *unrolled* DEMs, plus a sort.
+
+```bash
+emlint equiv before.dem after.dem
+emlint equiv before.dem after.dem --require identical --format json
+```
+
+From Python, `emlint.equiv(a, b, require=..., detector_map=..., observable_map=...)`
+returns the same report; `.exit_code`, `.to_dict()` and `.format_text()` give
+the exit code, the JSON object and the text.
 
 ## `emlint verify-witness`
 
@@ -678,7 +890,7 @@ directory. An empty `checks={}` selection raises `ValueError`.
 ### Reusable GitHub Action (`action.yml`)
 
 ```yaml
-- uses: MathysRennela/emlint@v0.2.7
+- uses: MathysRennela/emlint@v0.2.8
   with:
     source: path/to/model.dem
     severity: error
@@ -696,7 +908,7 @@ directory. An empty `checks={}` selection raises `ValueError`.
 | `context` | none | One `KEY=VALUE` per line, each passed as `--context`. |
 | `upload-sarif` | `"true"` | Upload a SARIF report to GitHub code scanning. |
 | `sarif-file` | `emlint-results.sarif` | Where the SARIF report is written. |
-| `emlint-version` | latest | A version specifier, for example `==0.2.7`. |
+| `emlint-version` | latest | A version specifier, for example `==0.2.8`. |
 | `python-version` | `3.12` | Python version to set up. |
 
 The Action's `exit-code` output and the step's exit status follow the
@@ -717,7 +929,7 @@ jobs:
     continue-on-error: true   # advisory: report, never block
     steps:
       - uses: actions/checkout@v7
-      - uses: MathysRennela/emlint@v0.2.7
+      - uses: MathysRennela/emlint@v0.2.8
         with:
           source: circuits/
           circuit: "true"
@@ -736,7 +948,7 @@ remove `continue-on-error`.
 ```yaml
 repos:
   - repo: https://github.com/MathysRennela/emlint
-    rev: v0.2.7
+    rev: v0.2.8
     hooks:
       - id: emlint-errors-only
 ```

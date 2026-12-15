@@ -6,7 +6,9 @@ Modules:
   binary symplectic helpers the checks share;
 - ``frontends``: strict constructors of a :class:`CodeModel` (Pauli strings,
   symplectic rows, JSON, YAML);
-- ``checks``: the single-code checks and their registry (``CODE_CHECKS``);
+- ``checks``: the single-code checks;
+- ``registry``: ``CodeCheckSpec``, ``CODE_CHECK_SPECS``, ``CODE_CHECKS``,
+  ``CODE_RULE_IDS``, and ``DETERMINISTIC_CODE_CHECKS``;
 - ``equiv``: the pairwise check that two codes generate the same stabilizer
   group.
 
@@ -17,12 +19,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
-from emlint.report import CODE_REPORT_PROFILE, PropertyResult, Report
+from emlint.report import CODE_REPORT_PROFILE, CodeSummary, PropertyResult, Report
 
 from .checks import (
-    CODE_CHECKS,
-    CODE_RULE_IDS,
-    DEFAULT_CODE_CHECKS,
     CodeCheckFn,
     check_logical_anticommutativity,
     check_logical_dimension_corank,
@@ -31,6 +30,14 @@ from .checks import (
     check_stabilizer_commutativity,
 )
 from .equiv import check_stabilizer_equality, stabilizer_equality
+from .registry import (
+    CODE_CHECKS,
+    CODE_CHECK_SPECS,
+    CODE_RULE_IDS,
+    CodeCheckSpec,
+    DEFAULT_CODE_CHECKS,
+    DETERMINISTIC_CODE_CHECKS,
+)
 from .frontends import (
     CODE_SCHEMA_VERSION,
     from_file,
@@ -39,7 +46,7 @@ from .frontends import (
     from_symplectic,
     from_yaml,
 )
-from .model import CodeModel
+from .model import CodeModel, _analyse, _minus_identity_in_group
 
 
 def check_code(
@@ -86,8 +93,26 @@ def check_code(
         )
     results: list[PropertyResult] = [fn(code) for fn in to_run.values()]
 
-    k_obs = code.k_claimed if code.k_claimed is not None else len(code.logical_x)
+    # The trusted dimension, never the claim: k_computed = n - rank S on the
+    # rank-reduced generating set. n - rank S is a
+    # logical dimension only for a commuting generator set without -I (the
+    # logical_dimension_corank gate); otherwise it can even be negative, so the
+    # report carries 0 and says why.
     diagnostics: dict[str, object] = {}
+    has_minus_identity, why = _minus_identity_in_group(code.stabilizers, code.n)
+    minus_reason: str | None = None
+    if has_minus_identity:
+        k_obs = 0
+        minus_reason = (
+            f"-I is in the generated group ({why}): n - rank S is no "
+            "logical dimension"
+        )
+        diagnostics["logical_dimension"] = {
+            "computed": False,
+            "reason": minus_reason,
+        }
+    else:
+        k_obs = code.n - code._stabilizer_analysis().rank
     if code.d_claimed is not None:
         # emlint does not certify code distance: the claim is disclosed as
         # unchecked, never silently carried. Exit-neutral by design.
@@ -101,22 +126,30 @@ def check_code(
         }
     return Report(
         results=results,
-        num_detectors=code.n,
-        num_observables=k_obs,
-        num_error_mechanisms=len(code.stabilizers),
         disabled_checks=disabled,
         profile=CODE_REPORT_PROFILE,
         diagnostics=diagnostics,
+        layer="codes",
+        subject=CodeSummary(
+            num_qubits=code.n,
+            num_logical_qubits=k_obs,
+            num_stabilizers=len(code.stabilizers),
+            logical_dimension_computed=not has_minus_identity,
+            logical_dimension_reason=minus_reason,
+        ),
     )
 
 
 __all__ = [
     "CODE_CHECKS",
+    "CODE_CHECK_SPECS",
     "CODE_RULE_IDS",
     "CODE_SCHEMA_VERSION",
     "CodeCheckFn",
+    "CodeCheckSpec",
     "CodeModel",
     "DEFAULT_CODE_CHECKS",
+    "DETERMINISTIC_CODE_CHECKS",
     "check_code",
     "check_logical_anticommutativity",
     "check_logical_dimension_corank",

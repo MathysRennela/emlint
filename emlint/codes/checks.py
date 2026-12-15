@@ -1,16 +1,16 @@
-"""Algebraic checks of one static stabilizer code, and their registry.
+"""Algebraic checks of one static stabilizer code.
 
 Each check takes a :class:`~emlint.codes.model.CodeModel` and is an exact GF(2)
-computation over the helpers of ``model``. ``CODE_CHECKS`` is the registry
-that :func:`emlint.codes.check_code` runs; the pairwise check of two codes is
-in ``equiv``.
+computation over the helpers of ``model``. Check metadata and ``CODE_CHECKS``
+live in :mod:`emlint.codes.registry`; the pairwise check of two codes is in
+:mod:`emlint.codes.equiv`.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 
-from emlint.report import PropertyResult, Severity
+from emlint.report import PropertyResult, Severity, require_rule_id
 
 from .model import (
     _MAX_SHOWN,
@@ -28,25 +28,10 @@ from .model import (
 
 CodeCheckFn = Callable[[CodeModel], PropertyResult]
 
-CODE_RULE_IDS: dict[str, str] = {
-    "redundant_stabilizers": "QEC001",
-    "stabilizer_commutativity": "QEC002",
-    "logical_dimension_corank": "QEC003",
-    "logical_anticommutativity": "QEC004",
-    "logical_synthesis": "QEC005",
-    "stabilizer_equality": "QEC006",
-}
-
-# Every code check is an exact GF(2) computation (each carries a completeness
-# argument in its docstring), so a severity override may upgrade any of them
-# to ``error`` (emlint.profiles.validate_severity_override).
-DETERMINISTIC_CODE_CHECKS: frozenset[str] = frozenset(CODE_RULE_IDS)
-
 
 def _skip(name: str, severity: Severity, message: str) -> PropertyResult:
     return PropertyResult(
         name=name,
-        rule_id=CODE_RULE_IDS[name],
         passed=False,
         severity=severity,
         status="skipped",
@@ -84,12 +69,11 @@ def check_redundant_stabilizers(code: CodeModel) -> PropertyResult:
     """
     name = "redundant_stabilizers"
     n = code.n
-    a = _analyse(code.stabilizers, n)
+    a = code._stabilizer_analysis()
     m = len(code.stabilizers)
     if not a.dependencies:
         return PropertyResult(
             name=name,
-            rule_id=CODE_RULE_IDS[name],
             passed=True,
             severity="error",
             message=f"rank H = |S| = {m}: generators are independent",
@@ -122,7 +106,6 @@ def check_redundant_stabilizers(code: CodeModel) -> PropertyResult:
         lines.append(f"... and {len(entries) - _MAX_SHOWN} more dependencies")
     return PropertyResult(
         name=name,
-        rule_id=CODE_RULE_IDS[name],
         passed=False,
         severity="info" if consistent else "error",
         message=(
@@ -135,7 +118,7 @@ def check_redundant_stabilizers(code: CodeModel) -> PropertyResult:
         ),
         counter_example="\n".join(lines),
         counter_example_data={
-            "rule_id": CODE_RULE_IDS[name],
+            "rule_id": require_rule_id(name),
             "num_generators": m,
             "rank": a.rank,
             "num_dependencies": len(entries),
@@ -171,11 +154,14 @@ def check_stabilizer_commutativity(code: CodeModel) -> PropertyResult:
     distance, or any circuit or DEM derived from it.
     """
     name = "stabilizer_commutativity"
+    cached = code._commutativity_cache
+    if cached is not None:
+        return cached
     n = code.n
-    vecs = tuple(_vec(p, n) for p in code.stabilizers)
+    a = code._stabilizer_analysis()
+    vecs = a.vecs
     pairs = _anticommuting_pairs(vecs, n)
     if not pairs:
-        a = _analyse(code.stabilizers, n)
         minus: list[tuple[int, list[int], str]] = []
         for i, combo in a.dependencies:
             prod = _product(code.stabilizers, _bits(combo), n)
@@ -188,9 +174,8 @@ def check_stabilizer_commutativity(code: CodeModel) -> PropertyResult:
             ]
             if len(minus) > _MAX_SHOWN:
                 lines.append(f"... and {len(minus) - _MAX_SHOWN} more products")
-            return PropertyResult(
+            res = PropertyResult(
                 name=name,
-                rule_id=CODE_RULE_IDS[name],
                 passed=False,
                 severity="error",
                 message=(
@@ -200,7 +185,7 @@ def check_stabilizer_commutativity(code: CodeModel) -> PropertyResult:
                 ),
                 counter_example="\n".join(lines),
                 counter_example_data={
-                    "rule_id": CODE_RULE_IDS[name],
+                    "rule_id": require_rule_id(name),
                     "num_anticommuting_pairs": 0,
                     "sub_finding": "minus_identity",
                     "minus_identity_products": [
@@ -213,9 +198,10 @@ def check_stabilizer_commutativity(code: CodeModel) -> PropertyResult:
                     ],
                 },
             )
-        return PropertyResult(
+            object.__setattr__(code, "_commutativity_cache", res)
+            return res
+        res = PropertyResult(
             name=name,
-            rule_id=CODE_RULE_IDS[name],
             passed=True,
             severity="error",
             message=(
@@ -223,6 +209,8 @@ def check_stabilizer_commutativity(code: CodeModel) -> PropertyResult:
                 "product of them equals -I"
             ),
         )
+        object.__setattr__(code, "_commutativity_cache", res)
+        return res
     data_pairs = []
     lines = []
     for i, j in pairs[:_MAX_SHOWN]:
@@ -242,9 +230,8 @@ def check_stabilizer_commutativity(code: CodeModel) -> PropertyResult:
         )
     if len(pairs) > _MAX_SHOWN:
         lines.append(f"... and {len(pairs) - _MAX_SHOWN} more pairs")
-    return PropertyResult(
+    res = PropertyResult(
         name=name,
-        rule_id=CODE_RULE_IDS[name],
         passed=False,
         severity="error",
         message=(
@@ -253,11 +240,13 @@ def check_stabilizer_commutativity(code: CodeModel) -> PropertyResult:
         ),
         counter_example="\n".join(lines),
         counter_example_data={
-            "rule_id": CODE_RULE_IDS[name],
+            "rule_id": require_rule_id(name),
             "num_anticommuting_pairs": len(pairs),
             "pairs": data_pairs,
         },
     )
+    object.__setattr__(code, "_commutativity_cache", res)
+    return res
 
 
 def check_logical_dimension_corank(code: CodeModel) -> PropertyResult:
@@ -271,7 +260,8 @@ def check_logical_dimension_corank(code: CodeModel) -> PropertyResult:
     logical operator supplied), even though ``n - 0 = n`` would match: no code
     protects them. ``skipped`` when no ``k_claimed`` is supplied or when
     ``stabilizer_commutativity`` fails (``n - rank S`` is then no logical
-    dimension).
+    dimension). ``rank S`` is the size of the rank-reduced generating set (the
+    GF(2) echelon basis), so redundant generators do not change it.
 
     Completeness argument (not labelled PROVEN): exact GF(2) elimination
     determines ``rank S``; gated on ``stabilizer_commutativity`` so ``n - rank S``
@@ -299,7 +289,7 @@ def check_logical_dimension_corank(code: CodeModel) -> PropertyResult:
             "logical dimension only for a commuting generator set without -I",
         )
     n = code.n
-    a = _analyse(code.stabilizers, n)
+    a = code._stabilizer_analysis()
     k_computed = n - a.rank
     trivial = a.rank == 0
     claims_logicals = code.k_claimed > 0 or bool(code.logical_x or code.logical_z)
@@ -312,7 +302,6 @@ def check_logical_dimension_corank(code: CodeModel) -> PropertyResult:
         )
         return PropertyResult(
             name=name,
-            rule_id=CODE_RULE_IDS[name],
             passed=False,
             severity="error",
             message=(
@@ -324,7 +313,7 @@ def check_logical_dimension_corank(code: CodeModel) -> PropertyResult:
                 f"k_claimed = {code.k_claimed}; {what}"
             ),
             counter_example_data={
-                "rule_id": CODE_RULE_IDS[name],
+                "rule_id": require_rule_id(name),
                 "n": n,
                 "num_generators": len(code.stabilizers),
                 "rank": 0,
@@ -339,7 +328,6 @@ def check_logical_dimension_corank(code: CodeModel) -> PropertyResult:
     if k_computed == code.k_claimed:
         return PropertyResult(
             name=name,
-            rule_id=CODE_RULE_IDS[name],
             passed=True,
             severity="error",
             message=(
@@ -357,7 +345,6 @@ def check_logical_dimension_corank(code: CodeModel) -> PropertyResult:
         ce += "; the empty set has rank 0"
     return PropertyResult(
         name=name,
-        rule_id=CODE_RULE_IDS[name],
         passed=False,
         severity="error",
         message=(
@@ -374,7 +361,7 @@ def check_logical_dimension_corank(code: CodeModel) -> PropertyResult:
             + "; fix the claim or the generator list."
         ),
         counter_example_data={
-            "rule_id": CODE_RULE_IDS[name],
+            "rule_id": require_rule_id(name),
             "n": n,
             "num_generators": len(code.stabilizers),
             "rank": a.rank,
@@ -402,6 +389,10 @@ def check_logical_anticommutativity(code: CodeModel) -> PropertyResult:
     fails. Membership in N(S) and independence modulo S are
     ``logical_synthesis``'s concern.
 
+    ``k_computed = n - rank S`` is computed on the rank-reduced generating set
+    (the GF(2) echelon basis of the symplectic generator vectors), so redundant
+    generators change neither ``k_computed`` nor group membership.
+
     Completeness argument (not labelled PROVEN): every one of the
     ``(2k)(2k-1)/2`` pairs is tested with the exact symplectic inner product;
     missing bases with ``k_computed > 0`` return ``skipped`` (never a pass),
@@ -424,14 +415,13 @@ def check_logical_anticommutativity(code: CodeModel) -> PropertyResult:
             "are only defined for a commuting generator set without -I",
         )
     n = code.n
-    a = _analyse(code.stabilizers, n)
+    a = code._stabilizer_analysis()
     k = n - a.rank
     nx, nz = len(code.logical_x), len(code.logical_z)
     if nx == 0 and nz == 0:
         if k == 0:
             return PropertyResult(
                 name=name,
-                rule_id=CODE_RULE_IDS[name],
                 passed=True,
                 severity="error",
                 message="k_computed = 0 and no logicals supplied: nothing to pair",
@@ -445,7 +435,6 @@ def check_logical_anticommutativity(code: CodeModel) -> PropertyResult:
     if nx != k or nz != k:
         return PropertyResult(
             name=name,
-            rule_id=CODE_RULE_IDS[name],
             passed=False,
             severity="error",
             message=(
@@ -457,7 +446,7 @@ def check_logical_anticommutativity(code: CodeModel) -> PropertyResult:
                 f"has exactly k_computed = n - rank S = {n} - {a.rank} = {k} of each"
             ),
             counter_example_data={
-                "rule_id": CODE_RULE_IDS[name],
+                "rule_id": require_rule_id(name),
                 "reason": "basis_size",
                 "num_logical_x": nx,
                 "num_logical_z": nz,
@@ -494,7 +483,6 @@ def check_logical_anticommutativity(code: CodeModel) -> PropertyResult:
     if not violations:
         return PropertyResult(
             name=name,
-            rule_id=CODE_RULE_IDS[name],
             passed=True,
             severity="error",
             message=f"{k} logical pair(s) satisfy the canonical relations",
@@ -508,13 +496,12 @@ def check_logical_anticommutativity(code: CodeModel) -> PropertyResult:
         lines.append(f"... and {len(violations) - _MAX_SHOWN} more")
     return PropertyResult(
         name=name,
-        rule_id=CODE_RULE_IDS[name],
         passed=False,
         severity="error",
         message=f"{len(violations)} logical commutation relation(s) violated",
         counter_example="\n".join(lines),
         counter_example_data={
-            "rule_id": CODE_RULE_IDS[name],
+            "rule_id": require_rule_id(name),
             "reason": "relations",
             "num_violations": len(violations),
             "violations": violations[:_MAX_SHOWN],
@@ -536,6 +523,10 @@ def check_logical_synthesis(code: CodeModel) -> PropertyResult:
     ``logical_dimension_corank``'s finding). No logicals with
     ``k_computed = 0`` passes; ``skipped`` when no logicals are supplied but
     ``k_computed > 0``, or when ``stabilizer_commutativity`` fails.
+
+    ``k_computed = n - rank S`` is computed on the rank-reduced generating set
+    (the GF(2) echelon basis of the symplectic generator vectors), so redundant
+    generators change neither ``k_computed`` nor group membership.
 
     Completeness argument (not labelled PROVEN): gated on
     ``stabilizer_commutativity``; normalizer membership, stabilizer-group
@@ -559,7 +550,7 @@ def check_logical_synthesis(code: CodeModel) -> PropertyResult:
             "is only defined for a commuting generator set without -I",
         )
     n = code.n
-    a = _analyse(code.stabilizers, n)
+    a = code._stabilizer_analysis()
     k = n - a.rank
     ops = [(f"X{i}", p) for i, p in enumerate(code.logical_x)] + [
         (f"Z{i}", p) for i, p in enumerate(code.logical_z)
@@ -569,7 +560,6 @@ def check_logical_synthesis(code: CodeModel) -> PropertyResult:
         if k == 0:
             return PropertyResult(
                 name=name,
-                rule_id=CODE_RULE_IDS[name],
                 passed=True,
                 severity="error",
                 message="k_computed = 0 and no logicals supplied: vacuous",
@@ -637,7 +627,6 @@ def check_logical_synthesis(code: CodeModel) -> PropertyResult:
     if not problems:
         return PropertyResult(
             name=name,
-            rule_id=CODE_RULE_IDS[name],
             passed=True,
             severity="error",
             message=(
@@ -650,7 +639,6 @@ def check_logical_synthesis(code: CodeModel) -> PropertyResult:
         lines.append(f"... and {len(problems) - _MAX_SHOWN} more")
     return PropertyResult(
         name=name,
-        rule_id=CODE_RULE_IDS[name],
         passed=False,
         severity="error",
         message=(
@@ -659,21 +647,10 @@ def check_logical_synthesis(code: CodeModel) -> PropertyResult:
         ),
         counter_example="\n".join(lines),
         counter_example_data={
-            "rule_id": CODE_RULE_IDS[name],
+            "rule_id": require_rule_id(name),
             "k_computed": k,
             "k_claimed": code.k_claimed,
             "num_problems": len(problems),
             "problems": problems[:_MAX_SHOWN],
         },
     )
-
-
-CODE_CHECKS: dict[str, CodeCheckFn] = {
-    "redundant_stabilizers": check_redundant_stabilizers,
-    "stabilizer_commutativity": check_stabilizer_commutativity,
-    "logical_dimension_corank": check_logical_dimension_corank,
-    "logical_anticommutativity": check_logical_anticommutativity,
-    "logical_synthesis": check_logical_synthesis,
-}
-
-DEFAULT_CODE_CHECKS: tuple[str, ...] = tuple(CODE_CHECKS)

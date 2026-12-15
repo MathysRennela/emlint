@@ -259,7 +259,7 @@ def test_verified_pairing_localizes_every_mechanism() -> None:
     for entry in report.entries:
         assert entry.locations
     # Each representative is one of the contributors stim reports, and the
-    # most probable of them (#311).
+    # most probable of them.
     every = {
         loc_mod._symptom(e.dem_error_terms): e.circuit_error_locations
         for e in circuit.explain_detector_error_model_errors(
@@ -434,7 +434,11 @@ def test_detector_only_witnesses_are_localized() -> None:
     observables; they must localize, not fall through as unparseable."""
     circuit = _noisy("color_code:memory_xyz")
     dem = str(circuit.detector_error_model())
-    report = emlint.check(dem, checks=emlint.ALL_CHECKS, context={"round_axis": -1})
+    report = emlint.check(
+        dem,
+        checks={"mechanism_time_span": emlint.ALL_CHECKS["mechanism_time_span"]},
+        context={"round_axis": -1},
+    )
     flagged = {r.name for r in report.results if not r.passed and r.status == "verdict"}
     assert "mechanism_time_span" in flagged
     out = localize_report(circuit, dem, report)
@@ -578,7 +582,7 @@ def test_localize_report_consumes_finding_specific_mechanism_keys(monkeypatch, k
 
 
 # ---------------------------------------------------------------------------
-# Representative choice (#311)
+# Representative choice
 # ---------------------------------------------------------------------------
 
 

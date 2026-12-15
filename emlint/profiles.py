@@ -13,16 +13,17 @@ from dataclasses import dataclass, replace
 from typing import Literal, TypeAlias
 
 from emlint.checks import CHECK_SPECS
-from emlint.report import PropertyResult, Severity
+from emlint.report import CheckMetadata, PropertyResult, Severity
 
 ContextValue: TypeAlias = bool | str | int | list[int] | tuple[int, ...]
 
 # Applicability tables derived from the single check-metadata registry
 # (emlint.checks.CHECK_SPECS); never edit them here.
 #
-# Deterministic checks alone may be upgraded to "error" by a severity override
-# (heuristic checks cannot); if one is skipped for missing context it surfaces
-# as inconclusive (exit 2), never a silent skip.
+# Deterministic DEM checks that surface missing required context as
+# inconclusive (exit 2) rather than a silent skip. Severity-override
+# upgrades check ``spec.deterministic`` across all three layers via
+# ``_lookup_check_spec``.
 _DETERMINISTIC_CHECKS = frozenset(
     name for name, spec in CHECK_SPECS.items() if spec.deterministic
 )
@@ -88,10 +89,10 @@ PROFILES: dict[str, Profile] = {
         name="strict-dem",
         description=(
             "Default for ordinary compiled DEMs assumed to be single decoding "
-            "graphs; demands syndrome-completeness context for detectability."
+            "graphs; demands syndrome-completeness context for detectability. "
+            "Declare single_decoding_graph=true to make a split graph an error."
         ),
         enabled_checks=(
-            "boundary_symmetry",
             "connectivity",
             "correctability",
             "detectability",
@@ -105,7 +106,11 @@ PROFILES: dict[str, Profile] = {
         context_requirements=(
             ("detectability", ("circuit_role", "complete_syndrome")),
         ),
-        severity_overrides=(("connectivity", "error"),),
+        # No connectivity override: a disconnected graph is an error only when
+        # the run declares single_decoding_graph=True. Stim's own correct
+        # memory circuits with before-round data noise alone have final-layer
+        # detectors no fault flips, so a profile-wide error failed correct
+        # circuits.
     ),
     "graphlike": Profile(
         name="graphlike",
@@ -140,7 +145,6 @@ PROFILES: dict[str, Profile] = {
             "which is skipped unless round_axis is declared."
         ),
         enabled_checks=(
-            "boundary_symmetry",
             "connectivity",
             "correctability",
             "detectability",
@@ -161,7 +165,6 @@ PROFILES: dict[str, Profile] = {
             "silent pass)."
         ),
         enabled_checks=(
-            "boundary_symmetry",
             "correctability",
             "detectability",
             "duplicates",
@@ -190,7 +193,8 @@ PROFILES["surface-code-circuit"] = replace(
         "Circuit-level extension of 'surface-code' for emlint check --circuit: "
         "the surface-code DEM checks on the derived DEM, the default circuit "
         "battery, and the opt-in circuit checks noise_model_intent (skipped on "
-        "CLI runs until expected_noise is supplied via Python), "
+        "runs without an expected_noise declaration, from --circuit-contracts "
+        "or Python), "
         "measurement_coverage, repeat_boundary_tick_consistency and "
         "two_qubit_noise_operand_symmetry. On a DEM run it equals "
         "'surface-code' (deprecated there: use 'surface-code')."
@@ -210,7 +214,8 @@ PROFILES["strict-dem-circuit"] = replace(
         "Circuit-level extension of 'strict-dem' for emlint check --circuit: "
         "the strict-dem DEM checks and context demands on the derived DEM, the "
         "default circuit battery, and the opt-in fault_propagation_weight "
-        "(skipped on CLI runs until a gadget_contract is supplied via Python). "
+        "(skipped without a gadget_contract, from --circuit-contracts or "
+        "Python). "
         "On a DEM run it equals 'strict-dem'."
     ),
     enabled_circuit_checks=(*_DEFAULT_CIRCUIT_BATTERY, "fault_propagation_weight"),
@@ -248,14 +253,48 @@ PROFILES["graphlike-decoder"] = replace(
 DEPRECATED_PROFILE_ALIASES: dict[str, str] = {"graphlike-decoder": "graphlike"}
 
 
-def _is_deterministic_code_check(check_name: str) -> bool:
-    """Whether *check_name* is a code-layer check (all are exact GF(2) checks).
+def _lookup_check_spec(check_name: str) -> CheckMetadata | None:
+    """Look up *check_name* across DEM, circuit, and code registries.
 
-    Imported lazily so ``import emlint`` never loads ``emlint.codes``.
+    Circuit and code registries are imported lazily so ``import emlint`` never
+    loads ``emlint.circuits`` or ``emlint.codes``.
     """
-    from emlint.codes.checks import DETERMINISTIC_CODE_CHECKS
+    spec: CheckMetadata | None = CHECK_SPECS.get(check_name)
+    if spec is not None:
+        return spec
+    from emlint.circuits.registry import CIRCUIT_CHECK_SPECS
 
-    return check_name in DETERMINISTIC_CODE_CHECKS
+    circuit_spec = CIRCUIT_CHECK_SPECS.get(check_name)
+    if circuit_spec is not None:
+        return circuit_spec
+    from emlint.codes.registry import CODE_CHECK_SPECS
+
+    return CODE_CHECK_SPECS.get(check_name)
+
+
+def resolve_rule_id(check_name: str) -> str | None:
+    """Resolve the rule ID for *check_name* across DEM, circuit, and code layers.
+
+    Unlike :func:`emlint.report.lookup_rule_id` (which inspects only already
+    loaded layers), this helper lazily loads ``emlint.circuits.registry`` and
+    ``emlint.codes.registry`` on demand so rule-ID lookup is never sensitive
+    to import order.
+    """
+    spec = _lookup_check_spec(check_name)
+    return spec.rule_id if spec is not None else None
+
+
+def all_rule_ids() -> dict[str, str]:
+    """Return ``{check_name: rule_id}`` across all three layers (DEM, circuit, code).
+
+    Lazily imports the circuit and code registries on demand; ``import emlint``
+    does not invoke this helper.
+    """
+    from emlint.checks import DEM_RULE_IDS
+    from emlint.circuits.registry import CIRCUIT_RULE_IDS
+    from emlint.codes.registry import CODE_RULE_IDS
+
+    return {**DEM_RULE_IDS, **CIRCUIT_RULE_IDS, **CODE_RULE_IDS}
 
 
 _SEVERITY_RANK: dict[str, int] = {"info": 0, "warning": 1, "error": 2}
@@ -264,18 +303,13 @@ _SEVERITY_RANK: dict[str, int] = {"info": 0, "warning": 1, "error": 2}
 def base_severity(check_name: str) -> str:
     """Return the severity of a failing verdict of *check_name* without context.
 
-    DEM checks read it from :data:`CHECK_SPECS`; deterministic circuit checks
-    and every code-layer check fail at ``error``, the other circuit checks at
-    ``warning``. An unknown (custom) check is taken to be ``error``, so any
-    override lowering it still counts as a downgrade.
+    Reads ``spec.severity`` from the unified check registries (DEM, circuit,
+    code). An unknown (custom) check is taken to be ``error``, so any override
+    lowering it still counts as a downgrade.
     """
-    spec = CHECK_SPECS.get(check_name)
+    spec = _lookup_check_spec(check_name)
     if spec is not None:
         return spec.severity
-    from emlint.circuits.registry import CIRCUIT_CHECKS, DETERMINISTIC_CIRCUIT_CHECKS
-
-    if check_name in CIRCUIT_CHECKS and check_name not in DETERMINISTIC_CIRCUIT_CHECKS:
-        return "warning"
     return "error"
 
 
@@ -301,13 +335,8 @@ def validate_severity_override(
     if severity not in _VALID_OVERRIDE_SEVERITIES:
         raise ValueError(f"invalid override severity {severity!r} for {check_name}")
     if severity == "error":
-        from emlint.circuits.registry import DETERMINISTIC_CIRCUIT_CHECKS
-
-        if (
-            check_name not in _DETERMINISTIC_CHECKS
-            and check_name not in DETERMINISTIC_CIRCUIT_CHECKS
-            and not _is_deterministic_code_check(check_name)
-        ):
+        spec = _lookup_check_spec(check_name)
+        if spec is None or not spec.deterministic:
             raise ValueError(
                 f"{check_name} is heuristic and cannot be upgraded to error; "
                 "only deterministic checks may be promoted"

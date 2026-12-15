@@ -47,6 +47,7 @@ its iteration path); it is never looked up as if its indices were absolute.
 from __future__ import annotations
 
 import dataclasses
+import math
 import re
 from types import MappingProxyType
 from collections.abc import Iterable, Mapping
@@ -420,9 +421,17 @@ def _expand(dem: stim.DetectorErrorModel, key: _MechKey) -> list[_Instance]:
     its iteration path. Which reading a witness needs is a per-check fact;
     until it is declared per check, a witness that matches both readings is
     read as a template (the shipped behavior).
+
+    If neither reading matches a line, ``key`` is read as an *event*: the
+    absolute target set at the exclusive-or (XOR) fold of the rates of every
+    line that flips exactly it, which is how ``high_probability_mechanisms``
+    names what it flags. The event resolves to all of those lines when their
+    folded rate equals the witnessed one to 1e-9 relative (the witness prints
+    12 significant digits).
     """
     templates: list[_Instance] = []
     absolutes: list[_Instance] = []
+    event_lines: list[_Instance] = []
     visited = 0
 
     def walk(block: stim.DetectorErrorModel, offset: int, path: tuple[int, ...]) -> int:
@@ -444,7 +453,8 @@ def _expand(dem: stim.DetectorErrorModel, key: _MechKey) -> list[_Instance]:
                 p = float(inst.args_copy()[0])
                 as_template = _matches((p, *_fold(targets)), key)
                 as_absolute = _matches((p, *_fold(targets, offset)), key)
-                if as_template or as_absolute:
+                as_event = _matches((key[0], *_fold(targets, offset)), key)
+                if as_template or as_absolute or as_event:
                     shifted = [
                         (
                             stim.DemTarget.relative_detector_id(t.val + offset)
@@ -460,13 +470,25 @@ def _expand(dem: stim.DetectorErrorModel, key: _MechKey) -> list[_Instance]:
                         templates.append(instance)
                     if as_absolute:
                         absolutes.append(instance)
+                    if as_event:
+                        event_lines.append(instance)
+                        if len(event_lines) > _MAX_INSTANCES:
+                            raise _BudgetExceeded
             elif inst.type == "shift_detectors":
                 shift = inst.targets_copy()[0]
                 offset += shift if isinstance(shift, int) else shift.val
         return offset
 
     walk(dem, 0, ())
-    return templates or absolutes
+    if templates or absolutes:
+        return templates or absolutes
+    folded = 0.0
+    for line in event_lines:
+        q = float(line.instruction.args_copy()[0])
+        folded = folded + q - 2.0 * folded * q
+    if event_lines and math.isclose(folded, key[0], rel_tol=1e-9, abs_tol=0.0):
+        return event_lines
+    return []
 
 
 def _symptom(terms: Iterable[stim.DemTargetWithCoords]) -> tuple[

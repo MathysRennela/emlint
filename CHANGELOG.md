@@ -7,6 +7,327 @@ this file follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.2.8] — 2026-12-15
+
+### Breaking changes
+
+Before 1.0, `0.2.z` releases may carry breaking and severity changes; the
+notable behaviour and verdict changes in this release are:
+
+- **`strict-dem` lowers `connectivity` from `error` to `warning`.** Declare
+  `single_decoding_graph=true` to keep exit code `1` on a split graph.
+- **`emlint relate` defaults `decompose_errors` to `False`** (previously
+  `True`). Pass `--decompose-errors` (or `decompose_errors=True`) to restore
+  decomposed reference derivation.
+- **`boundary_symmetry` left `strict-dem`, `surface-code` and
+  `subsystem-code`** (kept in `graphlike` and via `--only boundary_symmetry`).
+- **`relation_probability_policy` now also checks relative deviations (`1e-6`)**
+  under the default absolute tolerance, so a DEM rounded to fewer digits than
+  Stim can warn (exit `2`) where it previously exited `0`.
+- **`high_probability_mechanisms` removes the `high_combined_probability`
+  cause** and judges folded events rather than raw lines (reporting folded rates
+  in `mechanisms`), while semantic checks (`detectability`,
+  `observable_coverage`, `connectivity`, etc.) now ignore rate-0 and
+  self-cancelling lines.
+- **`emlint check --codes` always reports `num_observables` from `k_computed`**
+  rather than `k_claimed`.
+
+### Added
+
+- **Multi-layer `Report.layer` and typed `SubjectSummary`**: `Report`
+  gains additive `layer` (`"dem"`, `"circuit"`, `"codes"`, `"relation"`) and
+  `subject` (`DemSummary`, `CircuitSummary`, `CodeSummary`) fields, emitted in
+  JSON and SARIF run properties and used by `format_text` and `is_vacuous` in
+  place of the `profile == "codes"` sentinel. Legacy `num_detectors`,
+  `num_observables`, and `num_error_mechanisms` remain mirrored for v0.2.8
+  backward compatibility.
+
+- **`emlint equiv A B` and `emlint.equiv(a, b)`**: compare two DEMs on
+  a five-level ladder, `identical`, `same-mechanisms`, `same-decomposition`,
+  `equivalent` (default) and `close`, always reported in full with a diagnostic diff, side
+  invariants, a bound on the total-variation distance between the two record
+  distributions (and so on any fixed decoder's logical error rate; decoders
+  rebuilt from each DEM's mechanism list or `^` hints are not covered by
+  `equivalent` and require `same-mechanisms`), the
+  number of normal-form classes on one side only and the largest relative
+  rate deviation on shared classes (the two metrics of the DEMVal oracle of
+  J. Luo and Y. Suzuki, arXiv:2611.20501). Rates are folded
+  exactly (rational arithmetic); `equivalent` means the same classes and, per
+  class on `[0, 1/2)`, rates within a producer-rounding band of `64 * 2^-53`
+  relative, disclosed when used. At rates of 1/2 and above, where the normal
+  form no longer determines the distribution, unequal normal forms are
+  `inconclusive` unless the probability that one detector or observable flips
+  differs beyond that band, in which case `equivalent` fails;
+  `identical` and `same-mechanisms` compare rates exactly and also, for
+  `identical`, `REPEAT` structure. `--require LEVEL` picks the level that decides the
+  exit code: `0` when it holds, `1` when it fails or is `inconclusive`, `3` on
+  invalid input. An undeclared relabelling is never guessed: `--map FILE`
+  declares one, and `--search-relabelling` reports a candidate but never exits
+  `0`. Provisional: outside `docs/stability.md`, no MCP tool or SARIF yet.
+  Circuit pairs are not compared yet. `--time-budget SECONDS`
+  (`time_budget_s`, default 10 s) bounds the comparison's wall-clock time;
+  when it runs out every level is `inconclusive`. Above a size limit that
+  follows the budget (error lines and declarations after unrolling `REPEAT`
+  blocks, counted without unrolling; the budget divided by 40 µs, so 250,000
+  by default, at most 1,000,000), every level is `inconclusive` and nothing is
+  compared. Six silent defects that Luo and Suzuki
+  found in real DEM producers are acceptance tests, each caught by both `equiv` and `relate`.
+
+- **Each DEM check declares its level.** `CheckSpec` gains `level`
+  (`representation`, `semantic` or `intent`) with `consumer` (the convention a
+  representation check enforces) or `hypothesis` (what an intent check's
+  failure refutes). The registry rejects an `error`-severity check that names
+  neither, and `tests/test_semantic_invariance.py` now takes its lists from
+  the registry. `docs/checks.md` gains a Levels section, states the semantic
+  domain (rates in `[0, 1/2)`) and redefines `error` as a defect relative to
+  the named hypothesis or convention. The MCP `list_checks` tool reports
+  `level` and `judges`. No verdict changed.
+
+- **`equiv` and `relate` share one normal-form core** (`emlint/normal_form.py`):
+  the exclusive-or (XOR) fold of rates per flipped set, the `1e-15` cutoff for
+  classes on one side only, and the per-class relative deviation. They had four
+  copies between them. No result changes.
+
+- **`distance` circuit-input mode is shipped as `DEM014`** (`emlint/circuits/distance.py`):
+  `emlint check --circuit --only distance --context expected_distance=D` takes
+  a noisy circuit and asks whether its fault distance is below `D`. It is
+  opt-in, `error` severity, and refutation only: it reports a counter-example
+  when it finds one and never certifies a pass (omitting `expected_distance`
+  skips). A refutation is re-validated on
+  the detector error model before it is reported. It returns `inconclusive`
+  (never a pass) when the circuit expands past 1,000,000 instructions, when
+  `time_budget_s` runs out (the budget includes circuit lowering), under
+  `approximate_disjoint_errors=True`, or under `decompose_errors=True`. The
+  circuit is lowered to an
+  **undecomposed** detector error model, so each mechanism is one fault class.
+  A refutation is reported only when every witness mechanism is realised by one
+  circuit fault location whose effect is that mechanism's symptom and the
+  witness fault locations are mutually compatible in a single shot (no two
+  locations are mutually exclusive branches of the same noise instruction whose
+  product Pauli has zero probability); otherwise it is withheld as
+  `inconclusive`. See
+  [Opt-in circuit checks](docs/checks.md#opt-in-circuit-checks).
+
+- **`--circuit-contracts FILE` makes the intent circuit checks usable from
+  the command line.** `noise_model_intent` (`expected_noise`),
+  `fault_propagation_weight` (`gadget_contract`) and `logical_action`
+  (`declared_action`, `stabilizers`) used to be skipped on every CLI run
+  because their declarations were Python keyword arguments. A TOML or JSON
+  file now declares them, one table per check, with the shapes the Python API
+  takes (`emlint/circuits/contracts.py`). The file is validated before any
+  target is linted: an unknown table or key, a malformed value, or a table
+  for a check the run does not select exits `3`.
+
+### Fixed
+
+- **`emlint equiv --search-relabelling` reads tagged DEMs.** Its internal
+  text parser (`emlint/equiv/parser.py`) rejected Stim instruction tags
+  (`error[tag](p)`) and `#` comments; it now ignores both (`strip_tags`).
+  Tags carry no semantics in the `.dem` format.
+
+- **`boundary_symmetry` no longer reads a detector-free `^` component as a
+  distance-0 logical.** Stim's `decompose_errors=True` can split a fault into
+  a part with detectors and a part with observables only (`D0 D1 ^ L2`). The
+  check made the observable-only part a graph edge, so `L2` read distance 0:
+  160 of its 176 firings on DEMs from the public
+  [qldpc-challenge](https://github.com/unitaryfoundation/qldpc-challenge)
+  benchmark were this artifact. Such a part is now left out, as Stim's
+  `shortest_graphlike_error` and PyMatching do, and the result says how many
+  were left out (`dropped_detector_free_components` in failure data). A fault
+  whose parts all lack detectors still reads distance 0.
+
+- **`high_probability_mechanisms` no longer hides a high line behind an
+  undefined sibling.** A line above the threshold that shared its target set
+  with a negative or NaN line was not judged: the event was skipped and the
+  result was `inconclusive`, although the documented contract is
+  "inconclusive unless another finding already fails". The fold does not
+  judge such an event, so its lines are now judged as written, as lines
+  outside `[0, 1/2)` already were: the high line fails and the message says
+  the undefined line was not judged. The message also counts distinct target
+  sets instead of reported lines. Found by Hypothesis in
+  `tests/test_check_oracles.py`, which failed intermittently in CI; the
+  failing model is now a fixed `@example`.
+
+- **`high_probability_mechanisms`: an undefined sibling no longer hides a
+  coin flip either.** The `coin_flip` finding skipped a target set holding a
+  negative or NaN line, so `error(0.5) D0 D1` next to `error(nan) D0 D1` was
+  not reported as a coin flip, and the `gauge_detectors` alias (coin flips
+  only) returned `inconclusive`. Its lines are now judged as written, as for
+  `high`: a valid line within `tol` of 0.5 fails, since folding it with any
+  rate q in `[0, 1]` stays within `tol` of 0.5 (the fold minus 1/2 is
+  (p − 1/2)(1 − 2q)).
+
+- **Two rate-1 lines on the same target set no longer count as faults in the
+  semantic and intent checks.** Their events fold by XOR (`1 ⊕ 1 = 0`), so
+  `error(1) L0` written twice never flips `L0`, yet `detectability` failed at
+  `error` on it. The ten checks that judge the DEM's noise now set such lines
+  to rate 0 in pairs (keeping one when their number is odd), including pairs
+  that only meet across `REPEAT` iterations. `probability_bounds` still warns
+  on each rate of 1. Common path unchanged: the work is done only when a model
+  has two or more lines of rate 1.
+
+- **`high_probability_mechanisms` judges events, not lines.** The `high` and
+  `coin_flip` findings now judge each target set at the XOR fold of the rates
+  of its lines and report it that way, so splitting, merging or reordering
+  lines that keep the distribution leaves the whole result unchanged
+  (verdict, cause, counter-example, message). Before, `coin_flip` read each
+  line as written, so splitting an `error(0.4999995) D0 D1` line changed the
+  verdict under `threshold=0.6` or `allow_erasure`; and a split high rate was
+  reported with the undocumented cause `high_combined_probability`, which is
+  gone: every `high` hit has cause `high_probability_mechanism`, and its
+  `mechanisms` entries are events at their folded rate (12 significant
+  digits). Lines with a rate outside `[0, 1/2)` above the threshold are still
+  reported as written. `emlint check --localize` resolves an event to its lines.
+- **`relate` support checks ignore one-sided zero-probability mechanisms.**
+  `relation_justified_support` and `relation_complete_support` failed at
+  `error` on a signature present on one side only with merged probability at
+  most `1e-15`, such as an added `error(0) D0 D5`, which changes no
+  distribution. They now list it in the message and do not fail on it.
+
+- **`high_probability_mechanisms` speed after the combined-rate finding.** The
+  combined-rate test added in this release built the cross-scope reduction,
+  which reads every flattened mechanism, on every run. It now first bounds,
+  from the repeat templates, the combined rate any group of lines could reach,
+  and builds the reduction only when that bound passes the threshold. On a
+  distance-7, 100-round surface-code memory DEM the check alone went from about
+  220 ms back to about 50 ms, and the default battery from about 750 ms to
+  about 620 ms. No result changed: 3,512 results on 1,554 models were
+  identical with and without the skip.
+- **`mechanism_time_span` coverage counts inside repeats.** A `REPEAT` block
+  whose iterations share detector IDs (zero stride) is evaluated once, but its
+  mechanisms were also counted once, so the partial-coordinate disclosure
+  understated the unexamined share (for example "1 of 13" instead of "30 of
+  42") and the local class could report a verdict where the expanded model is
+  "coverage too partial". Counts are now weighted by the iterations; the
+  overall status was already the same.
+- **Counts inside repeats evaluated without expansion.** `boundary_symmetry`
+  counted a non-graphlike mechanism inside a zero-stride `REPEAT` once instead
+  of once per iteration (message and `non_graphlike_count`); `duplicates` did
+  not multiply its mixed-group and skipped-group counts by the iterations; and
+  the folded rate of a zero-stride duplicate group lost precision for rates
+  near `1e-12` or below. All three now match the expanded model; no verdict
+  changed.
+- **`distance` invalid-rate witness inside a repeat.** When a mechanism inside
+  a `REPEAT` body has a rate that is not a finite number in `[0, 1]`, the
+  inconclusive message showed it with body-relative detector IDs; it now shows
+  the first instance with absolute IDs, as the other checks do.
+
+### Changed
+
+- **`emlint relate` derives its reference undecomposed by default.**
+  `decompose_errors` now defaults to `False` in `emlint.relate`, the four
+  `relation_*` predicates and `emlint relate` (`--decompose-errors` turns it
+  back on). `relate` never compares `^` hints, and with the old default it
+  raised on circuits Stim cannot decompose (21 of 52 sampled
+  `qldpc-challenge` circuits). With `--decompose-errors`, such a circuit now
+  makes all four checks `inconclusive` with Stim's message instead of a
+  traceback; any other failure to derive the reference DEM still raises (CLI
+  exit `3`). Reports record `"decompose_errors": false` under
+  `diagnostics.reference_derivation`.
+- **Faster DEM reading and the combined-rate skip test.**
+  `from_stim_dem`, the error-model validation and the combined-rate bound
+  allocate less per mechanism: on a 130,380-mechanism `qldpc-challenge` DEM,
+  `emlint.check` takes 1.9 s instead of 4.1 s. No result changes.
+- **Circuit contexts lower the DEM only when it is read.**
+  `from_circuit` defers `detector_error_model()` and `from_stim_dem()` until
+  `.dem`, `.model` or `.dem_error` is first read; invalid `dem_options` still
+  raise at the call. Library callers that run only the circuit checks skip the
+  lowering (6.3 s to 0.7 s on a 294,840-mechanism `qldpc-challenge` circuit).
+  `emlint check --circuit` reads the DEM at once, so the CLI is unchanged. No
+  result changes.
+- **Faster code checks.** `CodeModel` caches its GF(2) analysis and the
+  `stabilizer_commutativity` result, and builds Pauli bit vectors from their
+  non-identity positions, so `check_code` on the 968-qubit
+  `qldpc-challenge` code takes 0.05 s instead of 4.8 s. No result changes.
+
+- **`boundary_symmetry` is only in the `graphlike` profile.** It left
+  `strict-dem`, `surface-code` and `subsystem-code` (and so
+  `strict-dem-circuit` and `surface-code-circuit`), where DEMs usually have one
+  observable and the check skips. Select it with `--profile graphlike` or
+  `--only boundary_symmetry`.
+- **`relation_probability_policy` also compares relative deviations.** Under
+  the absolute default (`1e-6`), a shared signature whose relative deviation
+  exceeds `1e-6` now fails the check too, at its `warning` severity, and every
+  result states the largest relative deviation. An explicitly looser absolute
+  tolerance turns the relative criterion off, and the result says so. A rate bug proportional to `p`
+  differs by about `p²` in absolute terms: a conversion bug that writes
+  `q = p/3` for the independent Pauli components of a depolarizing channel
+  (found by J. Luo and Y. Suzuki, arXiv:2611.20501) passed the absolute tolerance at `p ≤ 5e-4` and now fails. No error bound is
+  derived for the relative criterion. A DEM printed with fewer digits than
+  Stim may now warn where it passed (exit `2` instead of `0`); the hint says
+  how to tell rounding from a bug. The relative mode is unchanged.
+
+- **`strict-dem` no longer raises `connectivity` to `error`.** A disconnected
+  decoding graph is now a `warning` under `strict-dem`, as with no profile, and
+  becomes an `error` only when the run declares `single_decoding_graph=true`
+  (`--context single_decoding_graph=true` or `[tool.emlint.context]`). The
+  override failed correct circuits: in a Stim memory circuit whose only noise
+  is before-round data depolarization, no fault can flip the final-layer
+  detectors, so the graph splits, `strict-dem` exited `1`, and the error turned
+  downstream checks `inconclusive`. **Migration:** to keep exit code `1` on a
+  split graph, declare `single_decoding_graph=true`. A
+  `severity_overrides` entry `connectivity = "warning"` under `strict-dem` is
+  no longer a downgrade and no longer needs `--allow-severity-downgrade`.
+- **`mechanism_arity` and `observable_independence` no longer expand `REPEAT`
+  blocks.** Both now evaluate one template per repeat-body position, so their
+  cost no longer grows with repeat counts; verdicts are unchanged (proved for
+  both checks, and confirmed by randomized comparisons with the flattened
+  model). `observable_independence` output is
+  identical. `mechanism_arity` now reports, like `detectability`, one witness
+  per repeat-body position at its first iteration: its message reads
+  "Found N mechanism(s) across K distinct location(s)" when the two differ,
+  `counter_example_data` lists one entry per location in `mechanisms`,
+  `offending_detector_sets` and `offending_components`, and gains
+  `location_count`; `hyperedge_count` and `arity_histogram` still count every
+  instance.
+- **`connectivity` names detectors no mechanism touches.** When some components
+  of a split graph are declared detectors that no mechanism touches, the
+  message now says so and lists them, and `counter_example_data` gains
+  `untouched_detectors`. Such detectors can never fire; the old message blamed
+  a missing edge between regions.
+- **Two checks now judge what the DEM describes, not how it is written.**
+  The `high` finding of `high_probability_mechanisms` also fails when several
+  lines flip the same targets and their combined rate, the XOR fold, exceeds
+  the threshold although each line does not (new `combined` data); before,
+  splitting one high-rate line into several lower ones hid it.
+  `correctability` also compares the targets each mechanism actually flips
+  (the XOR of its `^` components) when components share a detector; before,
+  overlapping components could hide a weight-2 undetectable logical. Stim never
+  writes overlapping components, so Stim output is unaffected by the second
+  change. Both can turn a previous pass into a `warning`
+  (see [How to read this page](docs/checks.md#how-to-read-this-page)).
+- **Lines that can never fire are ignored by the checks that judge the
+  noise.** A line with rate 0, or whose targets cancel, changes nothing in
+  the distribution the DEM describes. `detectability`, `sensitivity`,
+  `observable_coverage`, `correctability`, the `high` finding of
+  `high_probability_mechanisms`, `mechanism_time_span`, `connectivity` and
+  `boundary_symmetry` now ignore them, as `observable_independence`,
+  `detector_redundancy` and `distance` already did for rate 0. So
+  `error(0) L0` no longer fails `detectability` (`error`), no longer makes
+  `L0` covered for `observable_coverage` (`error`), and a detector only a
+  rate-0 line touches is reported dead. A DEM whose lines all have rate 0 or
+  flip nothing is skipped by these checks (reason `no_live_mechanisms`).
+  `probability_bounds` still fails every rate of 0 at `error`, so a normal run
+  on such input still exits `1`. Every semantic check now gives the same
+  result on a DEM and on its normal form
+  (`tests/test_semantic_invariance.py`).
+- **`duplicates` counts locations like the other checks.** Inside a `REPEAT`
+  block evaluated without expansion, "distinct location(s)" and
+  `location_count` now count repeat-body positions, as `correctability` and
+  `detectability` do; `signature_count` still counts every instance. Before,
+  both numbers counted instances and were always equal.
+
+- **Code reports count the computed logical qubits.** The report of
+  `emlint check --codes` (and `emlint.codes.check_code`) set
+  `num_observables` from `k_claimed` when one was declared; it now always
+  reports `k_computed = n - rank S`, on the rank-reduced generating set, so a
+  wrong claim no longer shows in the report header. No verdict changes:
+  `logical_dimension_corank` still reports the claim against the computed
+  value. The text header reads `Logical qubits (computed)`. When `-I` is in
+  the generated group (anticommuting generators or a sign clash), `n - rank S`
+  is no logical dimension and can be negative: the report then carries `0`,
+  and `diagnostics["logical_dimension"]` and the header say why.
+
 ## [0.2.7] — 2026-12-06
 
 This release reorganizes the default DEM check battery after a review of what

@@ -391,4 +391,5 @@ def test_duplicates_single_iteration_repeat_matches_flat_text() -> None:
     assert repeated.passed == flat.passed
     assert repeated.severity == flat.severity
     assert "p_eff = 0.26" in repeated.counter_example
-    assert repeated.counter_example == flat.counter_example
+    assert repeated.counter_example.startswith(flat.counter_example)
+    assert "[REPEAT[0] iter 0]" in repeated.counter_example

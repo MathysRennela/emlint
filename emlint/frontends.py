@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from typing import Any
 
 import stim
@@ -55,40 +54,64 @@ def _walk_dem_instructions(
                     unknown_types.append("error(missing_probability_argument)")
                     continue
                 prob = args[0]
-                det_targets: set[int] = set()
-                obs_targets: set[int] = set()
+                det_targets: set[int] | None = None
+                obs_targets: set[int] | None = None
                 decomposition_hints: list[tuple[frozenset[int], frozenset[int]]] = []
                 component_detector_target_counts: list[int] = []
                 comp_dets: set[int] = set()
                 comp_obs: set[int] = set()
+                seen_comp_dets: set[int] = set()
+                seen_comp_obs: set[int] = set()
                 comp_detector_target_count = 0
-                target_counts: Counter[str] = Counter()
                 repeated: set[str] = set()
 
-                def collect_repeats() -> None:
-                    repeated.update(
-                        label for label, count in target_counts.items() if count > 1
-                    )
-                    target_counts.clear()
-
                 for t in instruction.targets_copy():
-                    if isinstance(t, stim.DemTarget) and t.is_relative_detector_id():
-                        det_targets ^= {t.val + current_offset}
-                        comp_dets ^= {t.val + current_offset}
+                    if not isinstance(t, stim.DemTarget):
+                        # integer targets are silently dropped.
+                        continue
+                    if t.is_relative_detector_id():
+                        d = t.val + current_offset
+                        if d in seen_comp_dets:
+                            repeated.add(f"D{d}")
+                            if d in comp_dets:
+                                comp_dets.remove(d)
+                            else:
+                                comp_dets.add(d)
+                        else:
+                            seen_comp_dets.add(d)
+                            comp_dets.add(d)
+                        if det_targets is not None:
+                            if d in det_targets:
+                                det_targets.remove(d)
+                            else:
+                                det_targets.add(d)
                         comp_detector_target_count += 1
-                        target_counts[f"D{t.val + current_offset}"] += 1
-                    elif isinstance(t, stim.DemTarget) and t.is_logical_observable_id():
-                        obs_targets ^= {t.val}
-                        comp_obs ^= {t.val}
-                        target_counts[f"L{t.val}"] += 1
-                    elif isinstance(t, stim.DemTarget) and t.is_separator():
+                    elif t.is_logical_observable_id():
+                        o = t.val
+                        if o in seen_comp_obs:
+                            repeated.add(f"L{o}")
+                            if o in comp_obs:
+                                comp_obs.remove(o)
+                            else:
+                                comp_obs.add(o)
+                        else:
+                            seen_comp_obs.add(o)
+                            comp_obs.add(o)
+                        if obs_targets is not None:
+                            if o in obs_targets:
+                                obs_targets.remove(o)
+                            else:
+                                obs_targets.add(o)
+                    elif t.is_separator():
                         # ^ marks a component boundary: record the completed
                         # component and start a new one. The merged signature
                         # above is kept independently of these hints. Repeats are
                         # counted per component: a detector listed once in each of
                         # two components is a legitimate cross-component overlap,
                         # not a repeated target.
-                        collect_repeats()
+                        if det_targets is None:
+                            det_targets = set(comp_dets)
+                            obs_targets = set(comp_obs)
                         decomposition_hints.append(
                             (frozenset(comp_dets), frozenset(comp_obs))
                         )
@@ -97,21 +120,26 @@ def _walk_dem_instructions(
                         )
                         comp_dets = set()
                         comp_obs = set()
+                        seen_comp_dets.clear()
+                        seen_comp_obs.clear()
                         comp_detector_target_count = 0
-                    # integer targets are silently dropped.
-                collect_repeats()
                 if decomposition_hints:
                     decomposition_hints.append(
                         (frozenset(comp_dets), frozenset(comp_obs))
                     )
+                    final_dets = frozenset(det_targets or ())
+                    final_obs = frozenset(obs_targets or ())
+                else:
+                    final_dets = frozenset(comp_dets)
+                    final_obs = frozenset(comp_obs)
                 component_detector_target_counts.append(comp_detector_target_count)
                 result.append(
                     ErrorMechanism(
                         probability=prob,
-                        detectors=frozenset(det_targets),
-                        observables=frozenset(obs_targets),
+                        detectors=final_dets,
+                        observables=final_obs,
                         decomposition_hints=tuple(decomposition_hints),
-                        repeated_targets=tuple(sorted(repeated)),
+                        repeated_targets=tuple(sorted(repeated)) if repeated else (),
                         component_detector_target_counts=tuple(
                             component_detector_target_counts
                         ),

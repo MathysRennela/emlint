@@ -206,9 +206,23 @@ def test_vacuous_dem_is_skipped_not_failed():
         assert r.severity == ("error" if single else "warning")
         assert r.counter_example_data == {"reason": "no_error_mechanisms"}
 
-    # A DEM with a declared p = 0 mechanism is NOT vacuous.
+    # A DEM whose only lines have rate 0 describes no noise either: it is
+    # skipped as such (probability_bounds reports the zero rate), not judged.
     p0_model = from_stim_dem(
         stim.DetectorErrorModel("error(0) D0\ndetector D0\ndetector D1")
     )
     r_p0 = check_connectivity(p0_model, single_decoding_graph=True)
-    assert r_p0.status == "verdict" and not r_p0.passed
+    assert r_p0.status == "skipped" and not r_p0.passed
+    assert r_p0.counter_example_data == {"reason": "no_live_mechanisms"}
+
+
+def test_zero_rate_line_is_no_edge():
+    # error(0) D0 D1 never fires, so it does not join D0 and D1.
+    joined = from_stim_dem(
+        stim.DetectorErrorModel("error(0.1) D0\nerror(0.1) D1 L0\nerror(0.1) D0 D1")
+    )
+    split = from_stim_dem(
+        stim.DetectorErrorModel("error(0.1) D0\nerror(0.1) D1 L0\nerror(0) D0 D1")
+    )
+    assert check_connectivity(joined).passed
+    assert not check_connectivity(split).passed

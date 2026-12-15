@@ -1294,7 +1294,7 @@ def test_single_file_behavior_unchanged(tmp_path, kind):
     result = _run(["check", str(path), "--format", "json"])
     assert result.returncode == _CODE_BY_KIND[kind]
     if kind == "unlintable":
-        # JSON still gets the error entry a multi-target run records (#309).
+        # JSON still gets the error entry a multi-target run records.
         data = json.loads(result.stdout)
         assert data["exit_code"] == 3 and data["source"] == str(path)
         assert "Unrecognized instruction" in data["error"]
@@ -2009,6 +2009,10 @@ def test_circuit_only_selection_still_reports_dem_counts(tmp_path):
         ["relate", "{dem}"],
         ["relate", "{dem}", "{dem}", "--format", "xml"],
         ["relate", "{dem}", "{dem}", "--context", "noequals"],
+        ["equiv", "{dem}"],
+        ["equiv", "{dem}", "{dem}", "--require", "same"],
+        ["equiv", "{dem}", "{dem}", "--tolerance", "-1"],
+        ["equiv", "{dem}", "{dem}", "--map", "/no/such/map.json"],
         ["verify-witness", "{dem}"],
         ["verify-witness", "{dem}", "0", "--format", "sarif"],
         ["no-such-command"],
@@ -2027,7 +2031,13 @@ def test_usage_errors_exit_3(tmp_path, argv):
 
 @pytest.mark.parametrize(
     "argv",
-    [["--help"], ["--version"], ["check", "--help"], ["relate", "--help"]],
+    [
+        ["--help"],
+        ["--version"],
+        ["check", "--help"],
+        ["relate", "--help"],
+        ["equiv", "--help"],
+    ],
 )
 def test_help_and_version_exit_0(argv):
     result = _run(argv)
@@ -2206,7 +2216,7 @@ def test_directory_link_loop_ends(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Issue #309: configuration validation and reporting gaps
+# Configuration validation and reporting gaps
 # ---------------------------------------------------------------------------
 
 _TWO_COMPONENT_DEM = "error(0.1) D0 L0\nerror(0.1) D1\n"
@@ -2260,20 +2270,29 @@ def test_deprecated_profile_alias_prints_note(tmp_path):
     assert "deprecated" not in plain.stderr
 
 
-def test_profile_severity_downgrade_displays_profile_severity(tmp_path):
+def test_strict_dem_keeps_connectivity_a_warning_unless_claimed(tmp_path):
+    """strict-dem does not raise connectivity to error: a split graph exits 2 under
+    the profile alone, and 1 once the run claims a single decoding graph."""
+    dem = _write(tmp_path, "two.dem", _TWO_COMPONENT_DEM)
+    plain = _run(["check", str(dem), "--profile", "strict-dem"])
+    assert plain.returncode == 2, plain.stdout + plain.stderr
+    claimed = _run(
+        [
+            "check",
+            str(dem),
+            "--profile",
+            "strict-dem",
+            "--context",
+            "single_decoding_graph=true",
+        ]
+    )
+    assert claimed.returncode == 1, claimed.stdout + claimed.stderr
     (tmp_path / "pyproject.toml").write_text(
         '[tool.emlint.severity_overrides]\nconnectivity = "warning"\n'
     )
-    dem = _write(tmp_path, "two.dem", _TWO_COMPONENT_DEM)
-    blocked = _run_with_cwd(tmp_path, ["check", str(dem), "--profile", "strict-dem"])
-    assert blocked.returncode == 3
-    assert "downgrading connectivity from error to warning" in blocked.stderr
-    allowed = _run_with_cwd(
-        tmp_path,
-        ["check", str(dem), "--profile", "strict-dem", "--allow-severity-downgrade"],
-    )
-    assert "[override] connectivity: severity error -> warning" in allowed.stdout
-    assert "warning -> warning" not in allowed.stdout
+    restated = _run_with_cwd(tmp_path, ["check", str(dem), "--profile", "strict-dem"])
+    assert restated.returncode == 2
+    assert "downgrading" not in restated.stderr
 
 
 def test_override_at_base_severity_is_not_a_downgrade(tmp_path):

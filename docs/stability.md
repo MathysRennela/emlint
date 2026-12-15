@@ -1,11 +1,15 @@
 # Stability
 
-The stable surface of emlint is what the public contract test,
-[`tests/test_public_contract.py`](https://github.com/MathysRennela/emlint/blob/main/tests/test_public_contract.py),
-pins. Continuous integration (CI) checks it against a committed snapshot,
-`tests/data/public_contract.json`. A change to anything listed below fails
-that test until the snapshot is updated in the same change, so every contract
-change is visible in review.
+The stable surface of emlint is the subset of the public contract snapshot
+checked by
+[`tests/test_public_contract.py`](https://github.com/MathysRennela/emlint/blob/main/tests/test_public_contract.py)
+against `tests/data/public_contract.json` listed under **Pinned** below. A
+change to any snapshot entry fails that test until the snapshot is updated in
+the same change, so every change is visible in review. Provisional items listed
+under **Not promised** (`emlint equiv` flags, `"equiv"` in `emlint.__all__`, and
+circuit rule IDs `CIRC001`–`CIRC011`) are also recorded in
+`tests/data/public_contract.json` for review visibility without a stability
+promise.
 
 ## Pinned
 
@@ -45,6 +49,8 @@ change is visible in review.
 - Experimental checks.
 - The circuit checks of `emlint check --circuit` (names, severities,
   messages and which checks run by default).
+- `emlint equiv` and `emlint.equiv`: flags, levels and JSON fields
+  (provisional in their first release).
 - Performance numbers.
 
 ## What "stable" means before 1.0

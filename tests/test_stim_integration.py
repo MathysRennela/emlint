@@ -256,9 +256,8 @@ def test_invalid_source_type_raises_type_error():
 # which warning-severity checks (not error-severity) fire. The allowed set below
 # documents *expected* warnings so that any new unexpected warning breaks CI.
 #
-# Observed warning profile (confirmed as of v0.1, using stim >= 1.14). Since
-# the 2026-11-29 check-value review the `duplicates` collisions listed below are
-# reported at info (`_EXPECTED_INFO`), not as warnings:
+# Observed warning profile (confirmed as of v0.1, using stim >= 1.14). The
+# `duplicates` collisions listed below are reported at info (`_EXPECTED_INFO`), not as warnings:
 #
 #  decompose=False:
 #  - surface_code:rotated_memory_z  d=3,5   → (none)
@@ -315,8 +314,8 @@ _EXPECTED_WARNINGS: dict[tuple[str, int, bool], set[str]] = {
     ("color_code:memory_xyz", 3, False): {"correctability"},
     ("color_code:memory_xyz", 3, True): {"correctability"},
 }
-# Cross-mechanism signature collisions alone are reported at info since the
-# 2026-11-29 check-value review (batch 1 Q1): they no longer count as warnings.
+# Cross-mechanism signature collisions alone are reported at info: they do
+# not count as warnings.
 _EXPECTED_INFO: dict[tuple[str, int, bool], set[str]] = {
     ("surface_code:rotated_memory_z", 7, False): {"duplicates"},
     ("surface_code:rotated_memory_z", 3, True): {"duplicates"},
@@ -563,7 +562,10 @@ def test_high_probability_mechanism_flagged_on_stim_surface_code(distance: int):
     assert not result.passed
     assert result.severity == "warning"
     assert result.counter_example is not None
-    assert "error(0.4) D0" in result.counter_example
+    # The surface code's own noise on D0 folds into the injected line: the
+    # event D0 is reported at its folded rate, just above 0.4.
+    assert result.counter_example.startswith("error(0.4")
+    assert " D0 — " in result.counter_example
 
 
 @pytest.mark.parametrize("distance", [3, 5])
@@ -627,10 +629,10 @@ def test_duplicated_observable_flagged_by_linear_independence_on_stim_surface_co
 
 @pytest.mark.parametrize("distance", [3, 5])
 def test_split_linear_independence_on_stim_surface_code(distance: int):
-    """D-2 split (batch 21 Q1) on real Stim DEMs, d = 3 and 5.
+    """observable_independence and detector_redundancy on real Stim DEMs, d = 3 and 5.
 
-    The clean DEM passes observable_independence; duplicating L0 into L1 (the
-    tqec#441 pattern) fails it. detector_redundancy skips without a declared
+    The clean DEM passes observable_independence; duplicating L0 into L1 fails
+    it. detector_redundancy skips without a declared
     expectation and checks one when declared.
     """
     clean = str(_flat_surface_dem(distance))
@@ -647,7 +649,7 @@ def test_split_linear_independence_on_stim_surface_code(distance: int):
 
 @pytest.mark.parametrize("distance", [3, 5])
 def test_distance_on_stim_surface_code(distance: int):
-    """distance (production since batch 17 Q2) on real Stim DEMs, d = 3 and 5.
+    """distance on real Stim DEMs, d = 3 and 5.
 
     At the code distance it never passes (refutation only, inconclusive). One
     above it, d = 3 is refuted with a re-validated witness of weight 3; d = 5

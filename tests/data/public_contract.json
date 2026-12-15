@@ -130,6 +130,19 @@
       "severity": "warning"
     }
   },
+  "circuit_rule_ids": {
+    "fault_propagation_weight": "CIRC006",
+    "irreducible_hook_excess": "CIRC003",
+    "leakage_relaxation_coverage": "CIRC009",
+    "logical_action": "CIRC011",
+    "measurement_coverage": "CIRC005",
+    "noise_model_intent": "CIRC004",
+    "noiseless_detector_determinism": "CIRC002",
+    "record_lookback": "CIRC001",
+    "repeat_boundary_tick_consistency": "CIRC007",
+    "two_qubit_noise_operand_symmetry": "CIRC008",
+    "unheralded_leakage": "CIRC010"
+  },
   "cli_flags": {
     "check": {
       "--allow-severity-downgrade": {
@@ -155,6 +168,14 @@
         "choices": null,
         "nargs": 0,
         "takes_value": false
+      },
+      "--circuit-contracts": {
+        "aliases": [
+          "--circuit-contracts"
+        ],
+        "choices": null,
+        "nargs": null,
+        "takes_value": true
       },
       "--codes": {
         "aliases": [
@@ -248,6 +269,77 @@
         "aliases": [],
         "choices": null,
         "nargs": "+",
+        "takes_value": true
+      }
+    },
+    "equiv": {
+      "--format": {
+        "aliases": [
+          "--format"
+        ],
+        "choices": [
+          "json",
+          "text"
+        ],
+        "nargs": null,
+        "takes_value": true
+      },
+      "--map": {
+        "aliases": [
+          "--map"
+        ],
+        "choices": null,
+        "nargs": null,
+        "takes_value": true
+      },
+      "--require": {
+        "aliases": [
+          "--require"
+        ],
+        "choices": [
+          "close",
+          "equivalent",
+          "identical",
+          "same-decomposition",
+          "same-mechanisms"
+        ],
+        "nargs": null,
+        "takes_value": true
+      },
+      "--search-relabelling": {
+        "aliases": [
+          "--search-relabelling"
+        ],
+        "choices": null,
+        "nargs": 0,
+        "takes_value": false
+      },
+      "--time-budget": {
+        "aliases": [
+          "--time-budget"
+        ],
+        "choices": null,
+        "nargs": null,
+        "takes_value": true
+      },
+      "--tolerance": {
+        "aliases": [
+          "--tolerance"
+        ],
+        "choices": null,
+        "nargs": null,
+        "takes_value": true
+      },
+      "first": {
+        "aliases": [],
+        "choices": null,
+        "nargs": null,
+        "takes_value": true
+      },
+      "second": {
+        "aliases": [],
+        "choices": null,
+        "nargs": null,
         "takes_value": true
       }
     },
@@ -432,6 +524,7 @@
       "Report",
       "WitnessResult",
       "check",
+      "equiv",
       "format_json",
       "format_text",
       "parse_context",
@@ -445,11 +538,13 @@
     "context",
     "diagnostics",
     "disabled_checks",
+    "layer",
     "num_detectors",
     "num_error_mechanisms",
     "num_observables",
     "profile",
     "results",
+    "subject",
     "unknown_instructions"
   ],
   "report_properties": [
@@ -510,10 +605,17 @@
       "has_inconclusive": "bool",
       "has_warnings": "bool",
       "is_vacuous": "bool",
+      "layer": "str",
       "num_detectors": "int",
       "num_error_mechanisms": "int",
       "num_observables": "int",
       "profile": "NoneType",
+      "subject": {
+        "kind": "str",
+        "num_detectors": "int",
+        "num_error_mechanisms": "int",
+        "num_observables": "int"
+      },
       "unknown_instructions": []
     },
     "sarif_driver": [
@@ -541,10 +643,12 @@
       "exit_code",
       "has_inconclusive",
       "is_vacuous",
+      "layer",
       "num_detectors",
       "num_error_mechanisms",
       "num_observables",
       "profile",
+      "subject",
       "unknown_instructions"
     ],
     "sarif_top_level": [

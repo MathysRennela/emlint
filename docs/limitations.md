@@ -14,6 +14,12 @@ not prove that:
 - the code has a desired distance (emlint never certifies a distance);
 - all combinations of physical faults are correctable.
 
+A DEM estimated from syndrome data usually declares no logical observables,
+because syndrome samples contain only detector outcomes. `observable_coverage`
+then has nothing to check and passes. Declare the observable count with
+`--context expected_observables=N` so that an observable no mechanism flips is
+reported.
+
 `emlint relate`, which compares a DEM with the reference DEM that Stim derives
 from a circuit, compares error probabilities only under
 `relation_intent=derived`, within a tolerance. Under `support_faithful` or
@@ -25,7 +31,8 @@ checks one structural property of the circuit or of its noise as written:
 together they do not show that the circuit implements the intended code, that
 its noise model matches the hardware, or that every fault path is covered.
 Three of them (`noise_model_intent`, `fault_propagation_weight`,
-`logical_action`) need a declaration that only the Python function accepts,
+`logical_action`) need a declaration supplied either via `--circuit-contracts FILE`
+on the command line or as Python keyword arguments,
 and the two leakage checks follow the DEM behaviour of Deltakit-Stim 0.2.7.
 The text report of a circuit run still opens with the DEM-only notice, because
 the DEM checks then run on the derived DEM.
@@ -36,6 +43,10 @@ stabilizer code with the claimed number of logical qubits and a valid logical
 basis. They say nothing about the code's distance (a `d_claimed` is reported
 as unverified), about how the code was constructed, or about any circuit or
 DEM built from it.
+
+The code checks accept stabilizer codes only. Subsystem (gauge) codes are out
+of their domain: a gauge generator set does not commute, so it fails
+`stabilizer_commutativity` instead of being read as a subsystem code.
 
 ## Warnings are contextual
 

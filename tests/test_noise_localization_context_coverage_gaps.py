@@ -28,6 +28,7 @@ from emlint.circuits.noise import (
 from emlint.circuits.records import check_measurement_coverage, check_record_lookback
 from emlint.context import ContextSchema, parse_context
 from emlint.model import ErrorMechanism, ErrorModel
+from helpers import assert_failed
 
 # ---------------------------------------------------------------------------
 # noise_model_intent: profile validation
@@ -139,7 +140,7 @@ def test_operand_symmetry_two_qubit_pauli_channel_term_on_the_pair_counts_as_2q(
 
 def test_operand_symmetry_pauli_channel_terms_on_a_stopped_operand_are_ignored():
     # H 0 ends qubit 0's window: the XI and XX terms after it are not gate
-    # noise, so no operand noise is left to compare: skipped (#311).
+    # noise, so no operand noise is left to compare: skipped.
     pc2 = "PAULI_CHANNEL_2(0,0,0,0.1,0.1,0,0,0,0,0,0,0,0,0,0) 0 1"
     result = check_two_qubit_noise_operand_symmetry(stim.Circuit("CX 0 1\nH 0\n" + pc2))
     assert result.status == "skipped"
@@ -154,6 +155,61 @@ def test_operand_symmetry_single_support_pauli_channel_term_on_open_operand_flag
     pair = result.counter_example_data["pairs"][0]
     assert pair["noise_on_first"] == []
     assert pair["noise_on_second"] == [["PAULI_CHANNEL_2:X", [0.1]]]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Minimal reproduction of the noise-before convention.
+        "DEPOLARIZE1(0.001) 0 1\nCX 0 1\nDEPOLARIZE1(0.001) 0\nM 0",
+        # Full ScaLERQEC SID-style circuit: single-qubit noise before every reset, gate, and measurement.
+        (
+            "DEPOLARIZE1(0.001) 0 1 2\nR 0 1 2\n"
+            "DEPOLARIZE1(0.001) 0\nH 0\n"
+            "DEPOLARIZE1(0.001) 0 1\nCX 0 1\n"
+            "DEPOLARIZE1(0.001) 1 2\nCX 1 2\n"
+            "DEPOLARIZE1(0.001) 0 2\nM 0 2\n"
+            "DETECTOR rec[-2] rec[-1]"
+        ),
+        # TICK-separated noise-before convention.
+        "DEPOLARIZE1(0.001) 0 1\nCX 0 1\nTICK\nDEPOLARIZE1(0.001) 0\nM 0",
+    ],
+)
+def test_operand_symmetry_noise_before_operations_is_inconclusive(text):
+    result = check_two_qubit_noise_operand_symmetry(stim.Circuit(text))
+    assert not result.passed
+    assert result.status == "inconclusive"
+    assert result.severity == "warning"
+    assert "before operations" in result.message
+    assert result.counter_example is not None
+    assert result.counter_example_data["noise_placement"] == "before_operations"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # After-reset noise followed by buggy single-operand CX noise and ancilla M:
+        # R 0 1 has no noise before it, so this is NOT a noise-before convention.
+        "R 0 1\nDEPOLARIZE1(0.001) 0 1\nCX 0 1\nDEPOLARIZE1(0.001) 0\nM 0",
+        # Trailing single-operand noise after the final gate is still flagged.
+        "DEPOLARIZE1(0.001) 0 1\nCX 0 1\nDEPOLARIZE1(0.001) 0",
+        # Zero-probability noise before CX does not count as effective pre-noise.
+        "DEPOLARIZE1(0) 0 1\nCX 0 1\nDEPOLARIZE1(0.001) 0\nM 0",
+    ],
+)
+def test_operand_symmetry_still_flags_after_gate_asymmetry_not_noise_before(text):
+    result = assert_failed(check_two_qubit_noise_operand_symmetry(stim.Circuit(text)))
+    assert result.status == "verdict"
+    assert result.severity == "warning"
+    assert "q0 gets DEPOLARIZE1(0.001), q1 gets none" in result.counter_example
+
+
+def test_operand_symmetry_noise_before_with_no_entangling_gate_skips():
+    result = check_two_qubit_noise_operand_symmetry(
+        stim.Circuit("DEPOLARIZE1(0.001) 0\nR 0\nDEPOLARIZE1(0.001) 0\nM 0")
+    )
+    assert result.status == "skipped"
+    assert result.counter_example_data["pairs_checked"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -531,7 +587,7 @@ def test_operand_symmetry_correlated_error_on_a_stopped_pair_is_ignored():
         result = check_two_qubit_noise_operand_symmetry(
             stim.Circuit("CX 0 1\nH 0\n" + noise)
         )
-        # Nothing reaches the pair's window, so skipped (#311).
+        # Nothing reaches the pair's window, so skipped.
         assert result.status == "skipped", noise
         assert result.counter_example_data["noisy_pairs"] == 0, noise
 

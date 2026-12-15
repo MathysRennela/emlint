@@ -740,3 +740,301 @@ def test_context_values_json_cannot_encode_are_stamped_json_safe():
             "t1": "nan",
             "t2": "inf",
         }
+
+
+# ---------------------------------------------------------------------------
+# Multi-layer Report & SubjectSummary
+# ---------------------------------------------------------------------------
+
+
+def test_code_summary_dispatches_without_profile_sentinel():
+    from emlint.report import CODE_REPORT_PROFILE, CodeSummary, DemSummary
+
+    # A CodeSummary report needs no magic profile="codes" sentinel.
+    code_report = Report(
+        results=[_passed("redundant_stabilizers")],
+        profile=None,
+        subject=CodeSummary(
+            num_qubits=7,
+            num_logical_qubits=1,
+            num_stabilizers=0,
+        ),
+    )
+    assert code_report.layer == "codes"
+    assert code_report.is_vacuous is False
+    text = format_text(code_report)
+    assert text.startswith(
+        "Qubits: 7  Logical qubits (computed): 1  Stabilizer generators: 0"
+    )
+    assert "[vacuous]" not in text
+
+    payload = json.loads(format_json(code_report))
+    assert payload["layer"] == "codes"
+    assert payload["subject"] == {
+        "kind": "codes",
+        "num_qubits": 7,
+        "num_logical_qubits": 1,
+        "num_stabilizers": 0,
+        "logical_dimension_computed": True,
+    }
+    sarif_props = json.loads(format_sarif(code_report))["runs"][0]["properties"]
+    assert sarif_props["layer"] == "codes"
+    assert sarif_props["subject"] == payload["subject"]
+
+    # Conversely, a DEM report with profile="codes" is not mistaken for a code report.
+    dem_report = Report(
+        results=[_passed()],
+        num_detectors=2,
+        num_observables=1,
+        num_error_mechanisms=0,
+        profile=CODE_REPORT_PROFILE,
+        layer="dem",
+        subject=DemSummary(num_detectors=2, num_observables=1, num_error_mechanisms=0),
+    )
+    assert dem_report.layer == "dem"
+    assert dem_report.is_vacuous is True
+    assert format_text(dem_report).startswith("Detectors: 2")
+
+
+def test_circuit_summary_unbuildable_is_not_vacuous_and_serializes():
+    from emlint.report import CircuitSummary
+
+    report = Report(
+        results=[_failed("noiseless_detector_determinism")],
+        subject=CircuitSummary(
+            num_detectors=0,
+            num_observables=0,
+            num_error_mechanisms=0,
+            dem_buildable=False,
+        ),
+    )
+    assert report.layer == "circuit"
+    assert report.is_vacuous is False
+    text = format_text(report)
+    assert "Circuit analysis (DEM lowering failed" in text
+    assert "DEM-only analysis" not in text
+    assert "Detectors: 0" not in text
+    data = json.loads(format_json(report))
+    assert data["layer"] == "circuit"
+    assert data["subject"] == {
+        "kind": "circuit",
+        "num_detectors": 0,
+        "num_observables": 0,
+        "num_error_mechanisms": 0,
+        "dem_buildable": False,
+    }
+    sarif_props = json.loads(format_sarif(report))["runs"][0]["properties"]
+    assert sarif_props["layer"] == "circuit"
+    assert sarif_props["subject"] == data["subject"]
+
+    buildable = Report(
+        results=[_passed("record_lookback")],
+        subject=CircuitSummary(
+            num_detectors=4,
+            num_observables=1,
+            num_error_mechanisms=8,
+            dem_buildable=True,
+        ),
+    )
+    assert buildable.is_vacuous is False
+    b_text = format_text(buildable)
+    assert b_text.startswith("Detectors: 4  Observables: 1  Error mechanisms: 8")
+    assert "Circuit + DEM analysis" in b_text
+    assert "DEM-only analysis" not in b_text
+
+
+def test_relation_layer_renders_relational_banner_without_diagnostics_sentinel():
+    report = Report(
+        results=[_passed("index_domain")],
+        num_detectors=3,
+        num_observables=1,
+        num_error_mechanisms=5,
+        layer="relation",
+    )
+    assert "Relational analysis" in format_text(report)
+    data = json.loads(format_json(report))
+    assert data["layer"] == "relation"
+    assert data["subject"]["kind"] == "dem"
+    assert data["num_detectors"] == 3
+
+
+def test_report_rejects_invalid_layer_or_conflicting_subject_and_counters():
+    import dataclasses
+    from emlint.report import CircuitSummary, CodeSummary, DemSummary
+
+    with pytest.raises(ValueError, match="invalid Report.layer"):
+        Report(results=[], layer="bogus")  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="conflicts with CodeSummary"):
+        Report(
+            results=[],
+            layer="circuit",
+            subject=CodeSummary(num_qubits=5, num_logical_qubits=1, num_stabilizers=4),
+        )
+
+    with pytest.raises(ValueError, match="conflicts with CircuitSummary"):
+        Report(
+            results=[],
+            layer="codes",
+            subject=CircuitSummary(
+                num_detectors=2, num_observables=1, num_error_mechanisms=3
+            ),
+        )
+
+    with pytest.raises(ValueError, match="conflicts with DemSummary"):
+        Report(
+            results=[],
+            layer="circuit",
+            subject=DemSummary(
+                num_detectors=2, num_observables=1, num_error_mechanisms=3
+            ),
+        )
+
+    with pytest.raises(ValueError, match="legacy counters"):
+        Report(
+            results=[],
+            num_detectors=5,
+            num_observables=1,
+            num_error_mechanisms=10,
+            subject=DemSummary(
+                num_detectors=2, num_observables=1, num_error_mechanisms=3
+            ),
+        )
+
+    base = Report(
+        results=[_passed()], num_detectors=4, num_observables=1, num_error_mechanisms=10
+    )
+    with pytest.raises(ValueError, match="legacy counters"):
+        dataclasses.replace(
+            base,
+            subject=DemSummary(
+                num_detectors=4, num_observables=1, num_error_mechanisms=0
+            ),
+        )
+
+
+def test_report_post_init_inference_and_not_computed_fallback():
+    from emlint.report import CircuitSummary, CodeSummary, DemSummary
+
+    legacy = Report([_passed()], 4, 1, 10)
+    assert legacy.layer == "dem"
+    assert legacy.subject == DemSummary(4, 1, 10)
+
+    inferred_circuit = Report(
+        results=[_failed("record_lookback")],
+        layer="circuit",
+        context={"dem_buildable": False},
+    )
+    assert inferred_circuit.subject == CircuitSummary(0, 0, 0, dem_buildable=False)
+    assert inferred_circuit.is_vacuous is False
+
+    inferred_code = Report(
+        results=[_failed("stabilizer_commutativity")],
+        num_detectors=2,
+        num_observables=0,
+        num_error_mechanisms=2,
+        layer="codes",
+        diagnostics={"logical_dimension": {"computed": False}},
+    )
+    assert isinstance(inferred_code.subject, CodeSummary)
+    assert inferred_code.subject.logical_dimension_computed is False
+    assert inferred_code.subject.logical_dimension_reason is None
+    text = format_text(inferred_code)
+    assert "not computed (undefined)" in text
+    assert "not computed (None)" not in text
+
+    # Also guard the diagnostic-only fallback when reason is missing/None.
+    code_diag_only = Report(
+        results=[_passed("redundant_stabilizers")],
+        subject=CodeSummary(num_qubits=2, num_logical_qubits=0, num_stabilizers=2),
+        diagnostics={"logical_dimension": {"computed": False, "reason": None}},
+    )
+    assert "not computed (undefined)" in format_text(code_diag_only)
+    assert "not computed (None)" not in format_text(code_diag_only)
+
+
+def test_multilayer_producers_and_severity_filtering_preserve_layer_and_subject():
+    import stim
+    from emlint.cli import _report_with_severities, _run_circuit_check
+    from emlint.codes import CodeModel, check_code
+    from emlint.relate import relate
+    from emlint.report import CircuitSummary, CodeSummary, DemSummary
+
+    # 1. check_code normal + -I in group
+    steane = CodeModel(
+        n=7,
+        stabilizers=[
+            stim.PauliString("IIIXXXX"),
+            stim.PauliString("IXXIIXX"),
+            stim.PauliString("XIXIXIX"),
+            stim.PauliString("IIIZZZZ"),
+            stim.PauliString("IZZIIZZ"),
+            stim.PauliString("ZIZIZIZ"),
+        ],
+    )
+    code_rep = check_code(steane)
+    assert code_rep.layer == "codes"
+    assert code_rep.subject == CodeSummary(
+        num_qubits=7, num_logical_qubits=1, num_stabilizers=6
+    )
+
+    bad_code = CodeModel(
+        n=2, stabilizers=[stim.PauliString("ZZ"), stim.PauliString("-ZZ")]
+    )
+    bad_rep = check_code(bad_code)
+    assert bad_rep.layer == "codes"
+    assert isinstance(bad_rep.subject, CodeSummary)
+    assert bad_rep.subject.logical_dimension_computed is False
+    assert bad_rep.subject.logical_dimension_reason is not None
+    assert "not computed (" in format_text(bad_rep)
+
+    filtered_code = _report_with_severities(bad_rep, {"error"})
+    assert filtered_code.layer == "codes"
+    assert filtered_code.subject == bad_rep.subject
+
+    # 2. relate
+    c = stim.Circuit.generated(
+        "repetition_code:memory",
+        rounds=2,
+        distance=3,
+        after_clifford_depolarization=0.01,
+    )
+    rel_rep = relate(c.detector_error_model(), c)
+    assert rel_rep.layer == "relation"
+    assert isinstance(rel_rep.subject, DemSummary)
+    filtered_rel = _report_with_severities(rel_rep, {"error"})
+    assert filtered_rel.layer == "relation"
+    assert filtered_rel.subject == rel_rep.subject
+
+    # 3. _run_circuit_check (buildable + unbuildable)
+    circ_ok = _run_circuit_check(
+        str(c),
+        circuit_names=["record_lookback"],
+        dem_names=["detectability"],
+        ignored=[],
+        profile_name=None,
+        run_context={},
+        allow_severity_downgrade=False,
+    )
+    assert circ_ok.layer == "circuit"
+    assert isinstance(circ_ok.subject, CircuitSummary)
+    assert circ_ok.subject.dem_buildable is True
+    assert "Circuit + DEM analysis" in format_text(circ_ok)
+
+    circ_bad = _run_circuit_check(
+        "H 0\nM 0\nDETECTOR rec[-1]\n",
+        circuit_names=["noiseless_detector_determinism"],
+        dem_names=["detectability"],
+        ignored=[],
+        profile_name=None,
+        run_context={},
+        allow_severity_downgrade=False,
+    )
+    assert circ_bad.layer == "circuit"
+    assert isinstance(circ_bad.subject, CircuitSummary)
+    assert circ_bad.subject.dem_buildable is False
+    assert circ_bad.is_vacuous is False
+    assert "DEM lowering failed" in format_text(circ_bad)
+    filtered_circ = _report_with_severities(circ_bad, {"error"})
+    assert filtered_circ.layer == "circuit"
+    assert filtered_circ.subject == circ_bad.subject

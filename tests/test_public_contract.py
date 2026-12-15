@@ -32,6 +32,7 @@ import pytest
 
 import emlint
 from emlint.checks import CHECK_ALIASES, CHECK_SPECS
+from emlint.circuits import CIRCUIT_RULE_IDS
 from emlint.cli import _build_parser, main
 from emlint.report import PropertyResult, Report, Severity
 
@@ -167,6 +168,7 @@ def current_contract(tmp: Path) -> dict[str, Any]:
             for name, spec in sorted(CHECK_SPECS.items())
         },
         "all_checks": sorted(emlint.ALL_CHECKS),
+        "circuit_rule_ids": dict(CIRCUIT_RULE_IDS),
         # Deprecated names that still select a check.
         "check_aliases": {
             name: {"canonical": alias.canonical, "subset": alias.subset}

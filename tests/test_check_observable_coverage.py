@@ -70,7 +70,7 @@ def test_mechanism_with_no_observables_does_not_satisfy_coverage():
     model = ErrorModel(
         detectors=set(),
         observables={0},
-        error_mechanisms=[_mech(0.1, observables=frozenset())],
+        error_mechanisms=[_mech(0.1, detectors=frozenset({99}))],
     )
     result = check_observable_coverage(model)
     assert not result.passed
@@ -88,7 +88,11 @@ def test_passing_result_has_no_counter_example():
 
 
 def test_single_uncovered_observable_fails():
-    model = ErrorModel(detectors=set(), observables={0}, error_mechanisms=[_mech(0.1)])
+    model = ErrorModel(
+        detectors=set(),
+        observables={0},
+        error_mechanisms=[_mech(0.1, detectors=frozenset({99}))],
+    )
     result = check_observable_coverage(model)
     assert not result.passed
     assert result.severity == "error"
@@ -96,20 +100,30 @@ def test_single_uncovered_observable_fails():
 
 def test_multiple_uncovered_observables_fail():
     model = ErrorModel(
-        detectors=set(), observables={0, 1, 2}, error_mechanisms=[_mech(0.1)]
+        detectors=set(),
+        observables={0, 1, 2},
+        error_mechanisms=[_mech(0.1, detectors=frozenset({99}))],
     )
     result = check_observable_coverage(model)
     assert not result.passed
 
 
 def test_result_name_on_failure():
-    model = ErrorModel(detectors=set(), observables={0}, error_mechanisms=[_mech(0.1)])
+    model = ErrorModel(
+        detectors=set(),
+        observables={0},
+        error_mechanisms=[_mech(0.1, detectors=frozenset({99}))],
+    )
     result = check_observable_coverage(model)
     assert result.name == "observable_coverage"
 
 
 def test_counter_example_not_none_on_failure():
-    model = ErrorModel(detectors=set(), observables={0}, error_mechanisms=[_mech(0.1)])
+    model = ErrorModel(
+        detectors=set(),
+        observables={0},
+        error_mechanisms=[_mech(0.1, detectors=frozenset({99}))],
+    )
     assert_failed(check_observable_coverage(model))
 
 
@@ -136,7 +150,9 @@ def test_truncation_message_when_many_uncovered_observables():
     """More than _MAX_SHOWN uncovered observables should mention the overflow count."""
     n = _MAX_SHOWN + 3
     model = ErrorModel(
-        detectors=set(), observables=set(range(n)), error_mechanisms=[_mech(0.1)]
+        detectors=set(),
+        observables=set(range(n)),
+        error_mechanisms=[_mech(0.1, detectors=frozenset({99}))],
     )
     result = assert_failed(check_observable_coverage(model))
     assert not result.passed
@@ -151,7 +167,9 @@ def test_truncation_boundary_exactly_max_shown_has_no_overflow():
     """
     n = _MAX_SHOWN
     model = ErrorModel(
-        detectors=set(), observables=set(range(n)), error_mechanisms=[_mech(0.1)]
+        detectors=set(),
+        observables=set(range(n)),
+        error_mechanisms=[_mech(0.1, detectors=frozenset({99}))],
     )
     result = assert_failed(check_observable_coverage(model))
     assert not result.passed
@@ -176,7 +194,11 @@ def test_passing_message_states_the_invariant():
 
 def test_counter_example_uses_L_prefix():
     """Uncovered observables must be reported as 'L{n}', not bare integers."""
-    model = ErrorModel(detectors=set(), observables={5}, error_mechanisms=[_mech(0.1)])
+    model = ErrorModel(
+        detectors=set(),
+        observables={5},
+        error_mechanisms=[_mech(0.1, detectors=frozenset({99}))],
+    )
     result = assert_failed(check_observable_coverage(model))
     assert "L5" in result.counter_example
 
@@ -184,7 +206,9 @@ def test_counter_example_uses_L_prefix():
 def test_message_contains_violation_count():
     """The failure message must state how many observables are uncovered."""
     model = ErrorModel(
-        detectors=set(), observables={0, 1, 2}, error_mechanisms=[_mech(0.1)]
+        detectors=set(),
+        observables={0, 1, 2},
+        error_mechanisms=[_mech(0.1, detectors=frozenset({99}))],
     )
     result = check_observable_coverage(model)
     assert not result.passed
@@ -232,19 +256,29 @@ def test_passing_result_has_no_counter_example_data():
 
 
 def test_failing_result_has_counter_example_data():
-    model = ErrorModel(detectors=set(), observables={0}, error_mechanisms=[_mech(0.1)])
+    model = ErrorModel(
+        detectors=set(),
+        observables={0},
+        error_mechanisms=[_mech(0.1, detectors=frozenset({99}))],
+    )
     assert_failed(check_observable_coverage(model))
 
 
 def test_counter_example_data_contains_observables_key():
-    model = ErrorModel(detectors=set(), observables={0}, error_mechanisms=[_mech(0.1)])
+    model = ErrorModel(
+        detectors=set(),
+        observables={0},
+        error_mechanisms=[_mech(0.1, detectors=frozenset({99}))],
+    )
     result = assert_failed(check_observable_coverage(model))
     assert "observables" in result.counter_example_data
 
 
 def test_counter_example_data_observables_is_list_of_ints():
     model = ErrorModel(
-        detectors=set(), observables={1, 3}, error_mechanisms=[_mech(0.1)]
+        detectors=set(),
+        observables={1, 3},
+        error_mechanisms=[_mech(0.1, detectors=frozenset({99}))],
     )
     result = assert_failed(check_observable_coverage(model))
     data = result.counter_example_data
@@ -254,7 +288,9 @@ def test_counter_example_data_observables_is_list_of_ints():
 
 def test_counter_example_data_contains_all_uncovered_observables():
     model = ErrorModel(
-        detectors=set(), observables={1, 3}, error_mechanisms=[_mech(0.1)]
+        detectors=set(),
+        observables={1, 3},
+        error_mechanisms=[_mech(0.1, detectors=frozenset({99}))],
     )
     result = assert_failed(check_observable_coverage(model))
     assert set(result.counter_example_data["observables"]) == {1, 3}

@@ -62,7 +62,7 @@ def test_mechanism_with_no_detectors_does_not_affect_declared_set():
     model = ErrorModel(
         detectors={0},
         observables=set(),
-        error_mechanisms=[_mech(0.1, detectors=frozenset())],
+        error_mechanisms=[_mech(0.1, observables=frozenset({99}))],
     )
     result = check_sensitivity(model)
     assert not result.passed
@@ -80,7 +80,11 @@ def test_passing_result_has_no_counter_example():
 
 
 def test_single_dead_detector_fails():
-    model = ErrorModel(detectors={0}, observables=set(), error_mechanisms=[_mech(0.1)])
+    model = ErrorModel(
+        detectors={0},
+        observables=set(),
+        error_mechanisms=[_mech(0.1, observables=frozenset({99}))],
+    )
     result = check_sensitivity(model)
     assert not result.passed
     assert result.severity == "warning"
@@ -88,32 +92,48 @@ def test_single_dead_detector_fails():
 
 def test_multiple_dead_detectors_fail():
     model = ErrorModel(
-        detectors={0, 1, 2}, observables=set(), error_mechanisms=[_mech(0.1)]
+        detectors={0, 1, 2},
+        observables=set(),
+        error_mechanisms=[_mech(0.1, observables=frozenset({99}))],
     )
     result = check_sensitivity(model)
     assert not result.passed
 
 
 def test_result_name_on_failure():
-    model = ErrorModel(detectors={0}, observables=set(), error_mechanisms=[_mech(0.1)])
+    model = ErrorModel(
+        detectors={0},
+        observables=set(),
+        error_mechanisms=[_mech(0.1, observables=frozenset({99}))],
+    )
     result = check_sensitivity(model)
     assert result.name == "sensitivity"
 
 
 def test_counter_example_not_none_on_failure():
-    model = ErrorModel(detectors={0}, observables=set(), error_mechanisms=[_mech(0.1)])
+    model = ErrorModel(
+        detectors={0},
+        observables=set(),
+        error_mechanisms=[_mech(0.1, observables=frozenset({99}))],
+    )
     assert_failed(check_sensitivity(model))
 
 
 def test_counter_example_contains_dead_detector_label():
-    model = ErrorModel(detectors={3}, observables=set(), error_mechanisms=[_mech(0.1)])
+    model = ErrorModel(
+        detectors={3},
+        observables=set(),
+        error_mechanisms=[_mech(0.1, observables=frozenset({99}))],
+    )
     result = assert_failed(check_sensitivity(model))
     assert "D3" in result.counter_example
 
 
 def test_message_contains_dead_count():
     model = ErrorModel(
-        detectors={0, 1}, observables=set(), error_mechanisms=[_mech(0.1)]
+        detectors={0, 1},
+        observables=set(),
+        error_mechanisms=[_mech(0.1, observables=frozenset({99}))],
     )
     result = check_sensitivity(model)
     assert "2 detector(s) are never triggered" in result.message
@@ -142,7 +162,9 @@ def test_truncation_message_when_many_dead_detectors():
     """More than _MAX_SHOWN dead detectors should mention the overflow count."""
     n = _MAX_SHOWN + 3
     model = ErrorModel(
-        detectors=set(range(n)), observables=set(), error_mechanisms=[_mech(0.1)]
+        detectors=set(range(n)),
+        observables=set(),
+        error_mechanisms=[_mech(0.1, observables=frozenset({99}))],
     )
     result = assert_failed(check_sensitivity(model))
     assert not result.passed
@@ -190,19 +212,29 @@ def test_passing_result_has_no_counter_example_data():
 
 
 def test_failing_result_has_counter_example_data():
-    model = ErrorModel(detectors={0}, observables=set(), error_mechanisms=[_mech(0.1)])
+    model = ErrorModel(
+        detectors={0},
+        observables=set(),
+        error_mechanisms=[_mech(0.1, observables=frozenset({99}))],
+    )
     assert_failed(check_sensitivity(model))
 
 
 def test_counter_example_data_has_detectors_key():
-    model = ErrorModel(detectors={0}, observables=set(), error_mechanisms=[_mech(0.1)])
+    model = ErrorModel(
+        detectors={0},
+        observables=set(),
+        error_mechanisms=[_mech(0.1, observables=frozenset({99}))],
+    )
     result = assert_failed(check_sensitivity(model))
     assert "detectors" in result.counter_example_data
 
 
 def test_counter_example_data_detectors_is_list_of_ints():
     model = ErrorModel(
-        detectors={3, 7}, observables=set(), error_mechanisms=[_mech(0.1)]
+        detectors={3, 7},
+        observables=set(),
+        error_mechanisms=[_mech(0.1, observables=frozenset({99}))],
     )
     result = assert_failed(check_sensitivity(model))
     data = result.counter_example_data
@@ -212,7 +244,9 @@ def test_counter_example_data_detectors_is_list_of_ints():
 
 def test_counter_example_data_contains_all_dead_detectors():
     model = ErrorModel(
-        detectors={3, 7}, observables=set(), error_mechanisms=[_mech(0.1)]
+        detectors={3, 7},
+        observables=set(),
+        error_mechanisms=[_mech(0.1, observables=frozenset({99}))],
     )
     result = assert_failed(check_sensitivity(model))
     assert set(result.counter_example_data["detectors"]) == {3, 7}
@@ -235,7 +269,7 @@ def test_dead_detector_with_coordinates_uses_annotated_label():
     model = ErrorModel(
         detectors={17},
         observables=set(),
-        error_mechanisms=[_mech(0.1)],
+        error_mechanisms=[_mech(0.1, observables=frozenset({99}))],
         detector_coords={17: (1.0, 0.0, 2.0)},
     )
     result = assert_failed(check_sensitivity(model))
@@ -245,7 +279,11 @@ def test_dead_detector_with_coordinates_uses_annotated_label():
 
 def test_dead_detector_without_coordinates_uses_plain_label():
     """When detector_coords is absent the counter-example must fall back to 'Dn' format."""
-    model = ErrorModel(detectors={17}, observables=set(), error_mechanisms=[_mech(0.1)])
+    model = ErrorModel(
+        detectors={17},
+        observables=set(),
+        error_mechanisms=[_mech(0.1, observables=frozenset({99}))],
+    )
     result = assert_failed(check_sensitivity(model))
     assert not result.passed
     assert "D17" in result.counter_example
@@ -316,7 +354,9 @@ def test_interval_merge_boundary_is_inclusive():
     residue: {0, 2, 6, 8} leaves D4 dead and must be flagged.
     """
     model = ErrorModel(
-        detectors=set(), observables=set(), error_mechanisms=[_mech(0.1)]
+        detectors=set(),
+        observables=set(),
+        error_mechanisms=[_mech(0.1, observables=frozenset({99}))],
     )
     from emlint.model import RepeatBlock
 
@@ -401,7 +441,9 @@ def test_sensitivity_truncation_boundary_exactly_max_shown():
     overflow note. (Catches the `> max_shown`→`>=` mutant.)"""
     dead = list(range(_MAX_SHOWN))
     model = ErrorModel(
-        detectors=set(dead), observables=set(), error_mechanisms=[_mech(0.1)]
+        detectors=set(dead),
+        observables=set(),
+        error_mechanisms=[_mech(0.1, observables=frozenset({99}))],
     )
     result = assert_failed(check_sensitivity(model))
     assert "more" not in result.counter_example

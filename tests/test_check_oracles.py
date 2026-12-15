@@ -16,9 +16,11 @@ the property under test — is fully independent.
 
 from __future__ import annotations
 
+import collections
+import dataclasses
 import math
 
-from hypothesis import given, settings, strategies as st
+from hypothesis import example, given, settings, strategies as st
 
 from emlint.checks import (
     check_boundary_symmetry,
@@ -149,14 +151,67 @@ def _repeat_models(draw):
     )
 
 
+def _live(m: ErrorMechanism) -> bool:
+    """A line that can change an outcome: nonzero rate and nonempty targets
+    Restated here, not imported."""
+    return m.probability != 0.0 and bool(m.detectors or m.observables)
+
+
+def _cancel_rate_one_pairs(model: ErrorModel) -> ErrorModel:
+    """Flat copy in which rate-1 lines on one effective target set are set to
+    rate 0 in pairs (1 XOR 1 = 0); with an odd number, one stays. The fold of
+    each set is unchanged. Restated here, not imported from _semantic_view."""
+    flat = model.flattened()
+    total = collections.Counter(
+        (m.detectors, m.observables) for m in flat if m.probability == 1.0
+    )
+    seen: collections.Counter = collections.Counter()
+    out = []
+    for m in flat:
+        key = (m.detectors, m.observables)
+        if m.probability == 1.0:
+            seen[key] += 1
+            if not (total[key] % 2 == 1 and seen[key] == total[key]):
+                m = dataclasses.replace(m, probability=0.0)
+        out.append(m)
+    return dataclasses.replace(model, error_mechanisms=out)
+
+
+def _high_oracle(mechanisms, threshold: float = 0.3) -> bool:
+    """True iff the high finding fires: a live line above the threshold, or
+    two or more lines with the same nonempty targets, all rates in [0, 1],
+    each at most the threshold, whose XOR fold exceeds it."""
+    if any(_live(m) and m.probability > threshold for m in mechanisms):
+        return True
+    groups: dict[tuple, list[float]] = {}
+    for m in mechanisms:
+        groups.setdefault((m.detectors, m.observables), []).append(m.probability)
+    return any(
+        (dets or obs)
+        and len(rates) >= 2
+        and all(math.isfinite(r) and 0.0 <= r <= 1.0 for r in rates)
+        and max(rates) <= threshold
+        and _fold(rates) > threshold
+        for (dets, obs), rates in groups.items()
+    )
+
+
 def _connectivity_oracle(model: ErrorModel) -> bool:
-    g: dict[object, set[object]] = {d: set() for d in model.detectors}
+    # Detectors referenced only by dead lines stay in the universe (they can
+    # never fire, so they are isolated); dead lines are no edges.
+    g: dict[object, set[object]] = {
+        d: set()
+        for d in set(model.detectors)
+        | {d for m in model.flattened() for d in m.detectors}
+    }
     boundary_nodes = (
         {obs: f"boundary_L{obs}" for obs in model.observables}
         if model.observables
         else {}
     )
     for mech in model.flattened():
+        if not _live(mech):
+            continue
         dets = sorted(mech.detectors)
         if len(dets) == 0:
             continue
@@ -204,6 +259,8 @@ def _boundary_symmetry_oracle(model: ErrorModel) -> bool:
     # detectors without a graphlike decomposition makes the result inconclusive.
     edges: list[ErrorMechanism] = []
     for mech in model.flattened():
+        if not _live(mech):
+            continue
         parts = (
             [
                 ErrorMechanism(mech.probability, d, o)
@@ -214,7 +271,10 @@ def _boundary_symmetry_oracle(model: ErrorModel) -> bool:
         )
         if any(len(part.detectors) > 2 for part in parts):
             return False
-        edges.extend(parts)
+        # A detector-free ^ component beside a detected one is no edge (Stim
+        # and PyMatching ignore it).
+        detected = [part for part in parts if part.detectors]
+        edges.extend(detected if mech.decomposition_hints and detected else parts)
     distances = _observable_distances(model, flat=edges)
     if any(d is None for d in distances.values()):
         return False
@@ -280,10 +340,15 @@ def _mechanism_time_span_oracle(model: ErrorModel) -> tuple[bool, str]:
 
 def _oracle_results(model: ErrorModel) -> dict[str, tuple[bool, str]]:
     mechanisms = model.flattened()
+    # Semantic checks see only live lines, after cancelling rate-1 pairs;
+    # representation checks see every line as written.
+    semantic_model = _cancel_rate_one_pairs(model)
+    semantic = semantic_model.flattened()
+    live = [m for m in semantic if _live(m)]
 
     signatures = [(m.detectors, m.observables) for m in mechanisms]
     syndrome_to_observables: dict[frozenset[int], set[frozenset[int]]] = {}
-    for mechanism in mechanisms:
+    for mechanism in live:
         syndrome_to_observables.setdefault(mechanism.detectors, set()).add(
             mechanism.observables
         )
@@ -298,7 +363,7 @@ def _oracle_results(model: ErrorModel) -> dict[str, tuple[bool, str]]:
     probability_one = any(m.probability == 1.0 for m in mechanisms)
     return {
         "detectability": (
-            all(not m.observables or m.detectors for m in mechanisms),
+            all(not m.observables or m.detectors for m in live),
             "error",
         ),
         # A mechanism-free DEM is reported as skipped (passed=False, status
@@ -307,18 +372,18 @@ def _oracle_results(model: ErrorModel) -> dict[str, tuple[bool, str]]:
         "sensitivity": (
             (
                 False
-                if not mechanisms
-                else model.detectors <= {d for m in mechanisms for d in m.detectors}
+                if not live
+                else model.detectors <= {d for m in live for d in m.detectors}
             ),
             "warning",
         ),
         "observable_coverage": (
             (
                 False
-                if not mechanisms
-                else model.observables <= {o for m in mechanisms for o in m.observables}
+                if not live
+                else model.observables <= {o for m in live for o in m.observables}
             ),
-            "warning" if not mechanisms else "error",
+            "warning" if not live else "error",
         ),
         # p = 1 alone is a warning sub-finding.
         "probability_bounds": (
@@ -352,7 +417,7 @@ def _oracle_results(model: ErrorModel) -> dict[str, tuple[bool, str]]:
         # max_load.
         # A NaN or negative probability makes it inconclusive (passed=False).
         "high_probability_mechanisms": (
-            all(not (m.probability > 0.3) for m in mechanisms)
+            not _high_oracle(semantic)
             and all(
                 not (math.isnan(m.probability) or m.probability < 0.0)
                 for m in mechanisms
@@ -368,12 +433,12 @@ def _oracle_results(model: ErrorModel) -> dict[str, tuple[bool, str]]:
             "warning",
         ),
         "mechanism_time_span": _mechanism_time_span_oracle(model),
-        "observable_independence": _observable_independence_oracle(model),
+        "observable_independence": _observable_independence_oracle(semantic_model),
         "detector_redundancy": _detector_redundancy_oracle(model),
         "mechanism_arity": _mechanism_arity_oracle(model),
         # A model with no declared mechanism is vacuous: skipped.
         "connectivity": (
-            bool(mechanisms) and _connectivity_oracle(model),
+            bool(live) and _connectivity_oracle(semantic_model),
             "warning",
         ),
         "boundary_symmetry": (
@@ -397,7 +462,7 @@ def _oracle_results(model: ErrorModel) -> dict[str, tuple[bool, str]]:
                 m.observables & model.observables
                 and not m.detectors
                 and m.probability != 0.0
-                for m in mechanisms
+                for m in semantic
             ),
             "error",
         ),
@@ -553,12 +618,29 @@ def _fold(probs: list[float]) -> float:
 
 @settings(deadline=None)
 @given(model=_flat_models(), max_load=st.floats(min_value=0.0, max_value=1.0))
+# Found by CI (Hypothesis 6.170.33): a line above the threshold sharing its
+# target set with a negative line was hidden, and the result was inconclusive.
+@example(
+    model=ErrorModel(
+        detectors=set(),
+        observables=set(),
+        error_mechanisms=[
+            ErrorMechanism(
+                probability=p,
+                detectors=frozenset(range(6)),
+                observables=frozenset([0, 1]),
+            )
+            for p in (0.375, -0.5)
+        ],
+    ),
+    max_load=0.0,
+)
 def test_load_finding_matches_an_independent_fold(model, max_load):
     """Replaces the deleted aggregate_noise_load oracle: the declared load
     finding fails exactly on a detector whose XOR fold exceeds max_load, and
     an undefined probability is never a pass."""
     mechs = model.flattened()
-    high = any(m.probability > 0.3 for m in mechs)
+    high = _high_oracle(mechs)
     coin = any(
         abs(m.probability - 0.5) <= 1e-6 and not m.observables and m.detectors
         for m in mechs

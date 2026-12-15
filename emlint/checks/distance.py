@@ -20,7 +20,12 @@ from emlint.checks._common import (
     _declared_detector_ids,
     _format_mech,
 )
-from emlint.checks._repeat import _iter_repeat_templates
+from emlint.checks._repeat import (
+    _has_repeat_blocks,
+    _iter_repeat_templates,
+    _semantic_view,
+    build_repeat_index,
+)
 from emlint.checks._witness import _xor_witness
 from emlint.checks.graph import (
     _distance_now,
@@ -2404,6 +2409,9 @@ def check_distance(
     Property: no independently re-validated logical-fault witness of weight below
     the declared ``expected_distance`` is found within the search budget.
     """
+    orig_model = model
+    has_repeats = _has_repeat_blocks(orig_model)
+    model = _semantic_view(model)
     invalid = _distance_target_argument_error(method, expected_distance)
     if invalid is not None:
         return invalid
@@ -2431,7 +2439,8 @@ def check_distance(
     )
     invalid_probability = next(
         (
-            t.mechanism
+            # Shown at its first iteration, with absolute detector IDs.
+            t.mechanism.shifted(t.absolute_start)
             for t in _iter_repeat_templates(model)
             if not math.isfinite(t.mechanism.probability)
             or not 0.0 <= t.mechanism.probability <= 1.0
@@ -2491,9 +2500,12 @@ def check_distance(
     start = _distance_now()
     token = _DISTANCE_DEADLINE.set(start + budget)
     try:
+        orig_flat_indices: list[int] | None = None
         if num_mechanisms <= expansion_guard:
-            model = _distance_search_model(model)
-        return _check_distance_dispatch(
+            if has_repeats:
+                orig_flat_indices = []
+            model = _distance_search_model(model, _index_out=orig_flat_indices)
+        result = _check_distance_dispatch(
             model,
             expected_distance,
             max_search_weight=max_search_weight,
@@ -2503,6 +2515,29 @@ def check_distance(
             max_radius=max_radius,
             max_nodes=max_nodes,
         )
+        if (
+            has_repeats
+            and not result.passed
+            and result.counter_example_data is not None
+            and "witness_indices" in result.counter_example_data
+        ):
+            repeat_index = build_repeat_index(orig_model)
+            indices = result.counter_example_data["witness_indices"]
+            locs = [
+                repeat_index.locate(
+                    orig_flat_indices[i] if orig_flat_indices is not None else i
+                )
+                for i in indices
+            ]
+            loc_dicts = [loc.to_dict() for loc in locs]
+            result.counter_example_data["witness_repeat_locations"] = loc_dicts
+            result.counter_example_data["repeat_locations"] = loc_dicts
+            loc_summary = ", ".join(loc.format() for loc in locs)
+            if result.counter_example:
+                result.counter_example = (
+                    f"{result.counter_example} [locations: {loc_summary}]"
+                )
+        return result
     except _DistanceTimeBudget:
         elapsed = _distance_now() - start
         return PropertyResult(
@@ -2541,13 +2576,16 @@ _DISTANCE_BUDGET_PER_MECHANISM_S = 0.0005
 _DISTANCE_BUDGET_MAX_S = 10.0
 
 
-def _distance_search_model(model: ErrorModel) -> ErrorModel:
+def _distance_search_model(
+    model: ErrorModel, *, _index_out: list[int] | None = None
+) -> ErrorModel:
     """The flattened model every distance graph, search and witness reads.
 
     ``p = 0`` mechanisms are dropped (they never fire; Stim drops them too),
     and the flattening polls the distance deadline, so a large ``REPEAT``
     expansion stops at the time budget. Declared detectors, observables,
-    coordinates and declared detector IDs are kept.
+    coordinates and declared detector IDs are kept. When *_index_out* is given,
+    each kept mechanism's original flat index in *model* is appended to it.
     """
     flat: list[ErrorMechanism | RepeatBlock] = []
     for count, mech in enumerate(model.iter_flattened()):
@@ -2555,6 +2593,8 @@ def _distance_search_model(model: ErrorModel) -> ErrorModel:
             _distance_time_check()
         if mech.probability != 0.0:
             flat.append(mech)
+            if _index_out is not None:
+                _index_out.append(count)
     return ErrorModel(
         detectors=set(model.detectors),
         observables=set(model.observables),

@@ -1012,7 +1012,7 @@ def test_duplicates_empty_signature_group():
 
 
 # ---------------------------------------------------------------------------
-# Repeated targets inside one instruction (PECOS#800 portability gap)
+# Repeated targets inside one instruction (readers disagree on their meaning)
 # ---------------------------------------------------------------------------
 
 

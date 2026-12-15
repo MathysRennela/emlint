@@ -1,4 +1,4 @@
-"""Guard: the checks layer imports downward only (notes/design/ARCHITECTURE.md).
+"""Guard: the checks layer imports downward only.
 
 ``emlint/checks/`` may import the standard library, ``stim``, the model and
 result types (``emlint.model``, ``emlint.report``) and other check modules;

@@ -315,7 +315,11 @@ def _pass(
     name: str, severity: Severity, message: str, hint: str | None = None
 ) -> PropertyResult:
     return PropertyResult(
-        name=name, passed=True, severity=severity, message=message, hint=hint
+        name=name,
+        passed=True,
+        severity=severity,
+        message=message,
+        hint=hint,
     )
 
 

@@ -7,3 +7,5 @@
 - ``emlint/agent/SKILL.md`` — the coding-agent skill, installable with
   ``emlint-mcp --install-skill DIR``.
 """
+
+from __future__ import annotations

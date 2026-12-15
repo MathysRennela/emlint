@@ -360,7 +360,7 @@ modelled as perfect.
 
 > `layer 2 qubit 3 (2q): expected DEPOLARIZE2(0.001), observed DEPOLARIZE2(0.002)`
 
-Opt-in, Python only. A qubit in a tick layer carries different noise from the
+Opt-in; needs `--circuit-contracts` or Python. A qubit in a tick layer carries different noise from the
 `expected_noise` profile for its class (`2q`, `1q`, `meas`, `reset`, `idle`).
 
 - **Likely causes:** a noise parameter passed to the wrong argument of the
@@ -377,7 +377,7 @@ Opt-in, Python only. A qubit in a tick layer carries different noise from the
 
 > `X0 at instruction #1 (X_ERROR, after 0 TICKs) -> undetected residual X1*X2 of weight 2 > 1`
 
-Opt-in, Python only. One fault spreads to more data qubits than the
+Opt-in; needs `--circuit-contracts` or Python. One fault spreads to more data qubits than the
 `gadget_contract` allows, and no detector notices it.
 
 - **Likely causes:** a missing flag qubit or verification measurement; a gate
@@ -418,7 +418,7 @@ is silently missing from the DEM, and a decoder built from it ignores it.
 
 > `logical X0 -> +Z, expected X0`
 
-Opt-in, Python only. The noiseless circuit maps a declared Pauli operator to
+Opt-in; needs `--circuit-contracts` or Python. The noiseless circuit maps a declared Pauli operator to
 something other than its declared output: it implements a different logical
 gate.
 

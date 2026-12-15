@@ -402,8 +402,10 @@ def check_measurement_coverage(
     Sub-finding ``maximality=True``: the
     DETECTOR and OBSERVABLE_INCLUDE rows span every measurement parity that is
     deterministic in the noiseless circuit, rank_GF(2)(rows) = M − r (Derks et
-    al. arXiv:2407.13826v3 §2.6). It catches a dropped detector whose records
-    other detectors still read. The deterministic space is the null space of
+    al. arXiv:2407.13826v3 §2.6). Equivalently, the rows span the dual of the
+    circuit's outcome code (Delfosse and Paetznick, arXiv:2304.05943v2, Thm. 1
+    and Cor. 2, whose Algorithm 1 computes that dual deterministically). It
+    catches a dropped detector whose records other detectors still read. The deterministic space is the null space of
     noiseless-shot differences (randomised; a false failure has probability
     <= 2**-64). When it cannot be evaluated (Pauli-target observables,
     heralded records, more than ``_MAX_RANK_MEASUREMENTS`` = 5,000

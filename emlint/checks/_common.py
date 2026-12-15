@@ -121,6 +121,8 @@ def _repeated_target_failure(
     max_shown: int,
     skipped_all_decomposed: int = 0,
     instances: int | None = None,
+    repeat_locations: list[dict[str, list[int]]] | None = None,
+    repeat_tags: list[str] | None = None,
 ) -> PropertyResult:
     """Build the ``duplicates`` failure for instructions that repeat a target.
 
@@ -131,7 +133,8 @@ def _repeated_target_failure(
         instances = len(repeated)
     lines = [
         f"error({mech.probability}) repeats {' '.join(mech.repeated_targets)}"
-        for mech in repeated[:max_shown]
+        + (repeat_tags[idx] if repeat_tags is not None else "")
+        for idx, mech in enumerate(repeated[:max_shown])
     ]
     if len(repeated) > max_shown:
         lines.append(f"(and {len(repeated) - max_shown} more)")
@@ -142,6 +145,17 @@ def _repeated_target_failure(
             f"intentional multi-decomposition and do not fail by default; pass "
             f"flag_mixed_decompositions=True to audit them."
         )
+    data: dict[str, object] = {
+        "cause": "repeated_target_in_mechanism",
+        "mechanism_count": instances,
+        "mechanisms": [
+            f"error({mech.probability}) repeats {' '.join(mech.repeated_targets)}"
+            for mech in repeated
+        ],
+        "skipped_all_decomposed_count": skipped_all_decomposed,
+    }
+    if repeat_locations is not None:
+        data["repeat_locations"] = repeat_locations
     return PropertyResult(
         name="duplicates",
         passed=False,
@@ -156,16 +170,7 @@ def _repeated_target_failure(
             f"shape comes from another producer or a hand edit." + skipped_clause
         ),
         counter_example="\n".join(lines),
-        counter_example_data={
-            "cause": "repeated_target_in_mechanism",
-            "mechanism_count": instances,
-            "mechanisms": [
-                f"error({mech.probability}) repeats "
-                f"{' '.join(mech.repeated_targets)}"
-                for mech in repeated
-            ],
-            "skipped_all_decomposed_count": skipped_all_decomposed,
-        },
+        counter_example_data=data,
         hint=(
             "Re-export the DEM from a producer that XOR-folds repeated "
             "targets, or delete the duplicate target (D0 D0 has no effect)."

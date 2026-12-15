@@ -13,6 +13,13 @@ from __future__ import annotations
 from emlint.model import ErrorMechanism, ErrorModel
 from emlint.report import PropertyResult
 from emlint.checks._common import _MAX_SHOWN, _format_mech, _require_max_shown
+from emlint.checks._repeat import (
+    _format_repeat_tag,
+    _has_repeat_blocks,
+    _iter_repeat_templates,
+    _template_location,
+    _template_multiplicity,
+)
 
 
 def _detector_components(mech: ErrorMechanism) -> tuple[frozenset[int], ...]:
@@ -101,8 +108,11 @@ def check_mechanism_arity(
         each ``^``-component's detector set and on observable membership; neither
         changes under the detector-ID shift a repeat applies (cardinalities are
         preserved and observable IDs are never shifted). The check therefore
-        evaluates the flattened model, which expands repeats, and needs no
-        template-local fast path.
+        evaluates one template per repeat-body position
+        (``_iter_repeat_templates``), without expanding repeats, and reports the
+        instance at the first iteration; counts and the histogram weight each
+        template by its number of instances. The verdict equals the flattened
+        one.
 
         Property: every `^` component has at most `max_check_weight` raw detector targets.
     """
@@ -130,14 +140,21 @@ def check_mechanism_arity(
             counter_example=f"invalid max_check_weight: {max_check_weight!r}",
             counter_example_data={"max_check_weight": max_check_weight},
         )
-    flat = model.flattened()
-    arities = [_component_arity(mech) for mech in flat]
+    templates = _iter_repeat_templates(model)
+    arities = [_component_arity(t.mechanism) for t in templates]
     max_arity = max(arities) if arities else 0
-    max_folded_arity = max((len(mech.detectors) for mech in flat), default=0)
-    hyperedges = [mech for mech in flat if _component_arity(mech) > max_check_weight]
+    max_folded_arity = max((len(t.mechanism.detectors) for t in templates), default=0)
     histogram: dict[int, int] = {}
-    for arity in arities:
-        histogram[arity] = histogram.get(arity, 0) + 1
+    for template, arity in zip(templates, arities):
+        histogram[arity] = histogram.get(arity, 0) + _template_multiplicity(template)
+    offending = [
+        template
+        for template, arity in zip(templates, arities)
+        if arity > max_check_weight
+    ]
+    # One witness per repeat-body position, at its first iteration.
+    hyperedges = [t.mechanism.shifted(t.absolute_start) for t in offending]
+    instance_count = sum(_template_multiplicity(t) for t in offending)
 
     offending_detector_sets = [sorted(mech.detectors) for mech in hyperedges]
     offending_components = [
@@ -147,8 +164,13 @@ def check_mechanism_arity(
     affected_observables = sorted({o for mech in hyperedges for o in mech.observables})
 
     if hyperedges:
+        repeat_locs = (
+            [_template_location(t) for t in offending]
+            if _has_repeat_blocks(model)
+            else None
+        )
         lines = []
-        for mech in hyperedges[:max_shown]:
+        for idx, mech in enumerate(hyperedges[:max_shown]):
             arity = _component_arity(mech)
             repeated_note = (
                 f" (source instruction repeats {' '.join(mech.repeated_targets)}; "
@@ -160,20 +182,45 @@ def check_mechanism_arity(
                 detail = f"{repeated_note} has an arity-{arity} component"
             else:
                 detail = f"{repeated_note} has arity {arity}"
+            tag = (
+                _format_repeat_tag(repeat_locs[idx]) if repeat_locs is not None else ""
+            )
             lines.append(
                 f"{_format_mech_components(mech)}{detail} "
-                f"(max allowed: {max_check_weight})"
+                f"(max allowed: {max_check_weight}){tag}"
             )
         if len(hyperedges) > max_shown:
             lines.append(f"(and {len(hyperedges) - max_shown} more)")
         counter = "; ".join(lines)
+        locations = (
+            f" across {len(hyperedges)} distinct location(s)"
+            if instance_count != len(hyperedges)
+            else ""
+        )
+        arity_data: dict[str, object] = {
+            "cause": "non_graphlike_mechanism",
+            "max_arity": max_arity,
+            "max_folded_arity": max_folded_arity,
+            "hyperedge_count": instance_count,
+            "location_count": len(hyperedges),
+            "offending_detector_sets": offending_detector_sets,
+            "offending_components": offending_components,
+            "offending_component_target_counts": [
+                list(_component_detector_target_counts(mech)) for mech in hyperedges
+            ],
+            "affected_observables": affected_observables,
+            "arity_histogram": histogram,
+            "mechanisms": [_format_mech_components(m) for m in hyperedges],
+        }
+        if repeat_locs is not None:
+            arity_data["repeat_locations"] = [loc.to_dict() for loc in repeat_locs]
         return PropertyResult(
             name="mechanism_arity",
             passed=False,
             severity="warning",
             message=(
-                f"Found {len(hyperedges)} mechanism(s) with component arity > "
-                f"{max_check_weight}. Max observed component "
+                f"Found {instance_count} mechanism(s){locations} with component "
+                f"arity > {max_check_weight}. Max observed component "
                 f"arity: {max_arity} (max XOR-fold arity: {max_folded_arity})."
                 + (
                     " Matching decoders (for example PyMatching) need mechanisms with "
@@ -194,20 +241,7 @@ def check_mechanism_arity(
                     else ""
                 )
             ),
-            counter_example_data={
-                "cause": "non_graphlike_mechanism",
-                "max_arity": max_arity,
-                "max_folded_arity": max_folded_arity,
-                "hyperedge_count": len(hyperedges),
-                "offending_detector_sets": offending_detector_sets,
-                "offending_components": offending_components,
-                "offending_component_target_counts": [
-                    list(_component_detector_target_counts(mech)) for mech in hyperedges
-                ],
-                "affected_observables": affected_observables,
-                "arity_histogram": histogram,
-                "mechanisms": [_format_mech_components(m) for m in hyperedges],
-            },
+            counter_example_data=arity_data,
         )
 
     return PropertyResult(

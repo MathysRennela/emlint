@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Literal
 
-from emlint.report import CheckFn, PropertyResult
+from emlint.report import CheckFn, CheckMetadata, PropertyResult, register_rule_ids
 from emlint.checks.coverage import (
     check_detectability,
     check_null_mechanism,
@@ -52,15 +52,19 @@ from emlint.checks.linear_algebra import (
 # ---------------------------------------------------------------------------
 
 ScopeCategory = Literal["template_local", "cross_scope", "global"]
+CheckLevel = Literal["representation", "semantic", "intent"]
 
 
-@dataclass(frozen=True)
-class CheckSpec:
-    """The single declared metadata record of one production check.
+@dataclass(frozen=True, kw_only=True)
+class CheckSpec(CheckMetadata):
+    """The single declared metadata record of one production DEM check.
 
-    Every per-check fact the dispatcher, the profiles, and the CLI need lives
-    here, next to the check functions; ``LOCAL_CHECKS``, ``GLOBAL_CHECKS``,
-    ``ALL_CHECKS``, ``DEFAULT_CHECKS``, ``OPT_IN_CHECKS`` and the private
+    Inherits the shared :class:`~emlint.report.CheckMetadata` contract
+    (``name``, ``fn``, ``severity``, ``deterministic``, ``rule_id``, ``opt_in``)
+    and adds DEM-specific dispatch and level fields. Every per-check fact the
+    dispatcher, the profiles, and the CLI need lives here, next to the check
+    functions; ``LOCAL_CHECKS``, ``GLOBAL_CHECKS``, ``ALL_CHECKS``,
+    ``DEFAULT_CHECKS``, ``OPT_IN_CHECKS``, ``DEM_RULE_IDS``, and the private
     applicability tables in :mod:`emlint.profiles` are all derived from
     :data:`CHECK_SPECS`. ``tests/test_registry_contract.py`` validates each
     record against its check's observable behavior, so an omission fails a
@@ -84,6 +88,8 @@ class CheckSpec:
         be upgraded to ``error``, and only they surface missing required
         context as ``inconclusive`` rather than ``skipped``. Every check whose
         default ``severity`` is ``error`` must be deterministic.
+    rule_id:
+        Flat ``DEM*`` rule identifier (``DEM001``–``DEM015`` in registry order).
     scope:
         ``template_local`` (decided per mechanism template, so one ``REPEAT``
         body stands for all its iterations), ``cross_scope`` (compares
@@ -91,6 +97,25 @@ class CheckSpec:
         the whole assembled mechanism set). Global
         checks are registered in ``GLOBAL_CHECKS``, the others in
         ``LOCAL_CHECKS``.
+    level:
+        What the check reads and what a failure means. ``representation``: how the
+        DEM is written (rates as written, repeated targets, ``^`` hints, line
+        order); a failure breaks the convention of the consumer named in
+        ``consumer``. ``semantic``: only the distribution over detector and
+        observable flips the DEM describes; the result is unchanged by any
+        rewrite that keeps that distribution, for rates in ``[0, 1/2)``
+        (``tests/test_semantic_invariance.py``). ``intent``: a semantic
+        check whose failure refutes the hypothesis about the producing
+        circuit named in ``hypothesis``; it promises the same invariance.
+        A flat DEM with rates in ``(0, 1)`` and distinct, nonempty target sets
+        is the correct DEM of some circuit, so only
+        ``representation`` and ``intent`` checks may fail at ``error``.
+    consumer:
+        For ``representation`` checks only: the consumer whose convention the
+        check enforces.
+    hypothesis:
+        For ``intent`` checks only: the hypothesis a failure refutes, and the
+        context claim or key that asserts it when there is one.
     shares_flatten_cache:
         Dispatcher hint: the check reads the shared flattened stream of a
         repeat-free model through ``_FlattenCache`` (its cross-scope reduction
@@ -131,14 +156,12 @@ class CheckSpec:
         no other check declares one.
     """
 
-    name: str
-    fn: CheckFn
-    severity: Literal["error", "warning"]
-    deterministic: bool
     scope: ScopeCategory
+    level: CheckLevel
+    consumer: str | None = None
+    hypothesis: str | None = None
     shares_flatten_cache: bool = False
     substrate: bool = False
-    opt_in: bool = False
     required_claims: tuple[str, ...] = ()
     unsupported_roles: frozenset[str] = frozenset()
     role_override_claim: str | None = None
@@ -165,6 +188,23 @@ def _validate_specs(specs: tuple[CheckSpec, ...]) -> dict[str, CheckSpec]:
             raise ValueError(
                 f"{spec.name}: an error-severity check must be deterministic"
             )
+        if (spec.level == "representation") != (spec.consumer is not None):
+            raise ValueError(
+                f"{spec.name}: a consumer is named by, and only by, a "
+                "representation check"
+            )
+        if (spec.level == "intent") != (spec.hypothesis is not None):
+            raise ValueError(
+                f"{spec.name}: a hypothesis is named by, and only by, an "
+                "intent check"
+            )
+        if spec.level == "semantic" and spec.severity == "error":
+            raise ValueError(
+                f"{spec.name}: an error-severity check must name the "
+                "hypothesis (intent) or consumer (representation) it judges"
+            )
+        if spec.required_claims and spec.level != "intent":
+            raise ValueError(f"{spec.name}: required_claims make it an intent check")
         if spec.role_override_claim is not None and not spec.unsupported_roles:
             raise ValueError(
                 f"{spec.name}: role_override_claim without unsupported_roles"
@@ -178,11 +218,18 @@ CHECK_SPECS: Mapping[str, CheckSpec] = MappingProxyType(
     _validate_specs(
         (
             CheckSpec(
-                "detectability",
-                check_detectability,
+                name="detectability",
+                fn=check_detectability,
+                rule_id="DEM001",
                 severity="error",
                 deterministic=True,
                 scope="template_local",
+                level="intent",
+                hypothesis=(
+                    "no single fault flips an observable without flipping "
+                    "a detector, the detectors being the complete syndrome "
+                    "(claim complete_syndrome)"
+                ),
                 substrate=True,
                 # The observable-flip => detector-trigger invariant presumes
                 # the detectors form the complete available syndrome.
@@ -193,53 +240,78 @@ CHECK_SPECS: Mapping[str, CheckSpec] = MappingProxyType(
                 role_override_claim="complete_syndrome",
             ),
             CheckSpec(
-                "sensitivity",
-                check_sensitivity,
+                name="sensitivity",
+                fn=check_sensitivity,
+                rule_id="DEM002",
                 severity="warning",
                 deterministic=False,
                 scope="template_local",
+                level="semantic",
             ),
             CheckSpec(
-                "observable_coverage",
-                check_observable_coverage,
+                name="observable_coverage",
+                fn=check_observable_coverage,
+                rule_id="DEM003",
                 severity="error",
                 deterministic=True,
                 scope="template_local",
+                level="intent",
+                hypothesis=("every declared observable is flipped by some fault"),
                 substrate=True,
             ),
             CheckSpec(
-                "probability_bounds",
-                check_probability_bounds,
+                name="probability_bounds",
+                fn=check_probability_bounds,
+                rule_id="DEM004",
                 severity="error",
                 deterministic=True,
                 scope="template_local",
+                level="representation",
+                consumer=(
+                    "every DEM consumer (Stim sampler, decoders): each line's "
+                    "rate is an independent Bernoulli probability in (0, 1)"
+                ),
                 substrate=True,
             ),
             # severity is the repeated-target finding; a cross-mechanism
             # signature collision alone fails at info (exit-neutral).
             CheckSpec(
-                "duplicates",
-                check_duplicates,
+                name="duplicates",
+                fn=check_duplicates,
+                rule_id="DEM005",
                 severity="warning",
                 deterministic=False,
                 scope="cross_scope",
+                level="representation",
+                consumer=(
+                    "readers and tools that compare DEMs line by line, and "
+                    "decoders that merge lines per the declared dem_assembly"
+                ),
                 shares_flatten_cache=True,
                 finalize=_finalize_duplicates,
             ),
             CheckSpec(
-                "correctability",
-                check_correctability,
+                name="correctability",
+                fn=check_correctability,
+                rule_id="DEM006",
                 severity="warning",
                 deterministic=False,
                 scope="cross_scope",
+                level="semantic",
                 shares_flatten_cache=True,
             ),
             CheckSpec(
-                "null_mechanism",
-                check_null_mechanism,
+                name="null_mechanism",
+                fn=check_null_mechanism,
+                rule_id="DEM007",
                 severity="warning",
                 deterministic=False,
                 scope="template_local",
+                level="representation",
+                consumer=(
+                    "readers, and samplers or decoders that carry a line "
+                    "flipping nothing as dead weight"
+                ),
             ),
             # Absorbs gauge_detectors as its coin_flip finding; the old name is
             # an alias (CHECK_ALIASES).
@@ -247,38 +319,53 @@ CHECK_SPECS: Mapping[str, CheckSpec] = MappingProxyType(
             # mechanisms across repeat iterations; high and coin_flip stay
             # template-local and O(1) in repeat counts.
             CheckSpec(
-                "high_probability_mechanisms",
-                check_high_probability_mechanisms,
+                name="high_probability_mechanisms",
+                fn=check_high_probability_mechanisms,
+                rule_id="DEM008",
                 severity="warning",
                 deterministic=False,
                 scope="cross_scope",
+                level="semantic",
                 accepts_max_load=True,
             ),
             # Decoder-family-specific: states a compatibility property under a
             # graphlike-decoder assumption; running it on hyperedge-native DEMs
             # by default would warn on correct models.
             CheckSpec(
-                "mechanism_arity",
-                check_mechanism_arity,
+                name="mechanism_arity",
+                fn=check_mechanism_arity,
+                rule_id="DEM009",
                 severity="warning",
                 deterministic=False,
                 scope="template_local",
+                level="representation",
+                consumer=(
+                    "graphlike decoders (minimum-weight perfect matching, "
+                    "PyMatching): at most 2 detectors per ^ component"
+                ),
                 opt_in=True,
             ),
             # Split of linear_independence; the old name is an alias of observable_independence (CHECK_ALIASES).
             CheckSpec(
-                "observable_independence",
-                check_observable_independence,
+                name="observable_independence",
+                fn=check_observable_independence,
+                rule_id="DEM010",
                 severity="warning",
                 deterministic=False,
                 scope="cross_scope",
+                level="semantic",
             ),
             CheckSpec(
-                "detector_redundancy",
-                check_detector_redundancy,
+                name="detector_redundancy",
+                fn=check_detector_redundancy,
+                rule_id="DEM011",
                 severity="warning",
                 deterministic=False,
                 scope="cross_scope",
+                level="intent",
+                hypothesis=(
+                    "the detector redundancy equals the declared " "expected_redundancy"
+                ),
                 accepts_expected_redundancy=True,
             ),
             # Merges hook_errors + temporal_span; skipped
@@ -287,48 +374,71 @@ CHECK_SPECS: Mapping[str, CheckSpec] = MappingProxyType(
             # cross_scope: the bulk class derives the boundary rounds from all
             # declared detector coordinates.
             CheckSpec(
-                "mechanism_time_span",
-                check_mechanism_time_span,
+                name="mechanism_time_span",
+                fn=check_mechanism_time_span,
+                rule_id="DEM012",
                 severity="warning",
                 deterministic=False,
                 scope="cross_scope",
+                level="semantic",
                 accepts_round_axis=True,
             ),
             # Global checks: topological properties of the assembled decoding
             # graph; they need the full mechanism set.
             CheckSpec(
-                "connectivity",
-                check_connectivity,
+                name="connectivity",
+                fn=check_connectivity,
+                rule_id="DEM013",
                 severity="warning",
                 deterministic=True,
                 scope="global",
+                level="intent",
+                hypothesis=(
+                    "the fault graph is connected; decided at error only "
+                    "under single_decoding_graph=true"
+                ),
                 substrate=True,
                 accepts_single_decoding_graph=True,
             ),
             # Opt-in, refutation only against a declared expected_distance, under a
             # size-dependent time budget; never certifies a pass.
             CheckSpec(
-                "distance",
-                check_distance,
+                name="distance",
+                fn=check_distance,
+                rule_id="DEM014",
                 severity="error",
                 deterministic=True,
                 scope="global",
+                level="intent",
+                hypothesis=(
+                    "the fault distance is at least the declared "
+                    "expected_distance (refutation only, never certified)"
+                ),
                 opt_in=True,
                 accepts_expected_distance=True,
             ),
             # Opt-in: skipped on most DEMs and slow, with no finding that the
             # default checks miss.
             CheckSpec(
-                "boundary_symmetry",
-                check_boundary_symmetry,
+                name="boundary_symmetry",
+                fn=check_boundary_symmetry,
+                rule_id="DEM015",
                 severity="warning",
                 deterministic=False,
                 scope="global",
+                level="representation",
+                consumer=(
+                    "matching decoders that build their graph from the ^ " "components"
+                ),
                 opt_in=True,
             ),
         )
     )
 )
+
+# Register DEM rule IDs with emlint.report so PropertyResult attaches them
+# without emlint/report.py hardcoding DEM check names.
+DEM_RULE_IDS: dict[str, str] = register_rule_ids("DEM", CHECK_SPECS)
 
 # The registries below are derived views of CHECK_SPECS; never edit them by
 # hand. LOCAL_CHECKS holds template-local and cross-scope checks, GLOBAL_CHECKS

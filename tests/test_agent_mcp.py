@@ -291,6 +291,10 @@ def test_list_checks_matches_the_registry(server):
     by_name = {c["name"]: c for c in payload["dem_checks"]}
     assert by_name["detectability"]["deterministic"] is True
     assert by_name["duplicates"]["deterministic"] is False
+    assert by_name["detectability"]["level"] == "intent"
+    assert "complete_syndrome" in by_name["detectability"]["judges"]
+    assert by_name["sensitivity"]["level"] == "semantic"
+    assert by_name["sensitivity"]["judges"] is None
     assert "strict-dem" in payload["profiles"]
 
 
@@ -300,7 +304,7 @@ def test_contract_discloses_exit_codes_and_missing_features(server):
     assert "is_vacuous" in payload["report_fields"]
     assert payload["layers"]["code"].startswith("shipped in the CLI")
     assert "results[].rule_id" in payload["report_fields"]
-    assert set(payload["not_yet_available"]) == {"circuit_rule_ids", "code_tool"}
+    assert set(payload["not_yet_available"]) == {"code_tool"}
 
 
 # ---------------------------------------------------------------------------

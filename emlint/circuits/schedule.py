@@ -78,8 +78,8 @@ def check_repeat_boundary_tick_consistency(
     Metric moved: calibration error (only of a noise model that a tick-layer
     rule later attaches; the DEM of the circuit as written is unchanged)
 
-    Inspired by a real failure (DEMVal construction C, arXiv:2611.20501v1): an
-    exporter emitted ``REPEAT`` bodies without their boundary ``TICK``, so the
+    Inspired by a real failure, found by J. Luo and Y. Suzuki (DEMVal,
+    arXiv:2611.20501): an exporter emitted ``REPEAT`` bodies without their boundary ``TICK``, so the
     last layer of iteration k and the first layer of iteration k+1 became one
     tick layer. The DEM is unchanged (noise is positional), but any tick-layer
     noise rule (SD6, SI1000) or scheduler applied to the exported circuit sees

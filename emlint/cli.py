@@ -29,6 +29,7 @@ from emlint.checks import (
     DEFAULT_CHECKS,
     canonical_check_name,
 )
+from emlint.equiv.ladder import LEVELS
 from emlint.profiles import ContextValue
 from emlint.report import Severity, format_json, format_sarif, format_text
 
@@ -78,6 +79,18 @@ def _build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Treat the input as a Stim circuit (.stim file or raw circuit text), "
         "run circuit checks, and compose with DEM checks on its derived DEM.",
+    )
+    check_cmd.add_argument(
+        "--circuit-contracts",
+        metavar="FILE",
+        default=None,
+        help="With --circuit: a TOML or JSON file (by extension; other "
+        "extensions are read as TOML) declaring what the circuit is meant to "
+        "do, for the intent circuit checks: [noise_model_intent] "
+        "expected_noise, [fault_propagation_weight] gadget_contract, "
+        "[logical_action] declared_action and stabilizers. Each check named "
+        "in the file must be selected (--check or a profile). An invalid "
+        "declaration exits 3.",
     )
     check_cmd.add_argument(
         "--codes",
@@ -251,8 +264,8 @@ def _build_parser() -> argparse.ArgumentParser:
     relate_cmd.add_argument(
         "--decompose-errors",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Derive reference DEM with decompose_errors=True (default: True).",
+        default=False,
+        help="Derive reference DEM with decompose_errors=True (default: False).",
     )
     relate_cmd.add_argument(
         "--approximate-disjoint-errors",
@@ -265,6 +278,67 @@ def _build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Derive reference DEM with flatten_loops=True (default: True).",
+    )
+
+    equiv_cmd = sub.add_parser(
+        "equiv",
+        help="Compare two DEMs on the identical / same-mechanisms / "
+        "same-decomposition / equivalent / close ladder.",
+        description="Compare two DEMs. Equivalent means Stim's sampler gives "
+        "identically distributed detector and observable records for both "
+        "(same declared detectors and observables, same normal form; exact "
+        "for rates below 1/2). The ladder is always reported in full; "
+        "--require picks the level that decides the exit code: 0 when it "
+        "holds, 1 when it fails or is inconclusive, 3 on invalid input. "
+        "'equivalent' covers any fixed decoder, not a decoder rebuilt from "
+        "each DEM's ^ decomposition (that needs same-decomposition) or "
+        "mechanism list (same-mechanisms). A regression "
+        "check within one pipeline with stable detector numbering; it does "
+        "not certify code distance. Provisional: outside docs/stability.md.",
+    )
+    equiv_cmd.add_argument("first", metavar="A", help="First .dem file.")
+    equiv_cmd.add_argument("second", metavar="B", help="Second .dem file.")
+    equiv_cmd.add_argument(
+        "--require",
+        choices=list(LEVELS),
+        default="equivalent",
+        help="Ladder level that decides the exit code (default: equivalent).",
+    )
+    equiv_cmd.add_argument(
+        "--map",
+        metavar="FILE",
+        default=None,
+        help='Declared relabelling of B onto A, JSON: {"detectors": {"3": 0}, '
+        '"observables": {}}. Unmapped labels keep their index; an undeclared '
+        "relabelling is never guessed.",
+    )
+    equiv_cmd.add_argument(
+        "--tolerance",
+        type=float,
+        default=None,
+        help="Absolute normal-form rate threshold for close (default: 1e-6).",
+    )
+    equiv_cmd.add_argument(
+        "--search-relabelling",
+        action="store_true",
+        default=False,
+        help="Search for a relabelling of B onto A (GI-hard, bounded) and "
+        "report it. Diagnostic only: the command then never exits 0.",
+    )
+    equiv_cmd.add_argument(
+        "--time-budget",
+        metavar="SECONDS",
+        type=float,
+        default=None,
+        help="Wall-clock budget of the comparison (default: 10). When it runs "
+        "out every level is inconclusive (exit 1). Pass a larger value for "
+        "large inputs.",
+    )
+    equiv_cmd.add_argument(
+        "--format",
+        choices=["text", "json"],
+        default="text",
+        help="Output format (default: text).",
     )
     return parser
 
@@ -498,6 +572,8 @@ def _report_with_severities(report: "emlint.Report", severities: set[str]):
         profile=report.profile,
         context=report.context,
         diagnostics=dict(report.diagnostics),
+        layer=report.layer,
+        subject=report.subject,
     )
 
 
@@ -826,6 +902,36 @@ def _resolve_circuit_selection(
     return circuit_names, dem_names, available_checks
 
 
+def _load_circuit_contracts(
+    path: str | None, circuit_names: list[str]
+) -> dict[str, dict[str, Any]]:
+    """Read ``--circuit-contracts``; exit 3 on any invalid or unused entry."""
+    if path is None:
+        return {}
+    from emlint.circuits.contracts import load_circuit_contracts
+
+    fmt = "json" if Path(path).suffix.lower() == ".json" else "toml"
+    contracts: dict[str, dict[str, Any]] = {}
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+        contracts = load_circuit_contracts(text, fmt=fmt)
+    except (OSError, UnicodeDecodeError) as exc:
+        _invalid_config(f"cannot read --circuit-contracts {path}: {exc}")
+    except ValueError as exc:
+        _invalid_config(f"invalid --circuit-contracts {path}: {exc}")
+    if not contracts:
+        _invalid_config(f"--circuit-contracts {path} declares no contract")
+    unselected = [name for name in contracts if name not in circuit_names]
+    if unselected:
+        # A declaration that no selected check reads would be silently unused.
+        _invalid_config(
+            f"--circuit-contracts declares {', '.join(unselected)}, which this "
+            "run does not select; add --check NAME or use a profile that "
+            "enables it"
+        )
+    return contracts
+
+
 def _run_circuit_check(
     raw_circuit: str,
     *,
@@ -836,21 +942,61 @@ def _run_circuit_check(
     run_context: dict[str, ContextValue],
     allow_severity_downgrade: bool,
     dem_options: dict[str, bool | float] | None = None,
+    circuit_contracts: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> "emlint.Report":
     """Run circuit checks and (when lowerable) DEM checks for ``--circuit``.
 
     ``dem_options`` are the declared ``--dem-option`` lowering options,
     forwarded to ``stim.Circuit.detector_error_model``; none declared means
-    stim's defaults."""
-    from emlint.circuits import CIRCUIT_CHECKS, from_circuit
-    from emlint.report import PropertyResult, Report
+    stim's defaults. ``circuit_contracts`` maps an intent circuit check to the
+    keyword arguments read by ``--circuit-contracts``."""
+    import stim
+    from emlint.circuits import (
+        CIRCUIT_CHECKS,
+        check_distance as check_circuit_distance,
+        from_circuit,
+    )
+    from emlint.report import CircuitSummary, PropertyResult, Report
 
     try:
         context = from_circuit(raw_circuit, **(dem_options or {}))
     except (OSError, ValueError, MemoryError) as exc:
         raise _UnlintableInput(str(exc)) from exc
 
-    circuit_results = [CIRCUIT_CHECKS[name](context) for name in circuit_names]
+    contracts = circuit_contracts or {}
+    circuit_results = [
+        CIRCUIT_CHECKS[name](context, **contracts.get(name, {}))
+        for name in circuit_names
+    ]
+
+    # Under --circuit, always route ``distance`` through the circuit-input mode
+    # BEFORE touching ``context.dem`` so its 1,000,000-instruction guard and
+    # ``time_budget_s`` deadline execute ahead of lazy DEM lowering, witnesses
+    # are confirmed in the circuit, approximate_disjoint_errors and
+    # decompose_errors refutations are withheld, and omitting
+    # ``expected_distance`` yields ``skipped`` instead of DEM report-only pass.
+    has_circuit_distance = isinstance(context.circuit, stim.Circuit) and any(
+        canonical_check_name(n) == "distance" for n in dem_names
+    )
+    remaining_dem_names = [
+        n
+        for n in dem_names
+        if not (has_circuit_distance and canonical_check_name(n) == "distance")
+    ]
+    circuit_distance_results: list[PropertyResult] = []
+    if has_circuit_distance:
+        expected_distance = run_context.get("expected_distance")
+        circuit_distance_results.append(
+            check_circuit_distance(
+                context,
+                expected_distance=(
+                    expected_distance
+                    if isinstance(expected_distance, int)
+                    and not isinstance(expected_distance, bool)
+                    else None
+                ),
+            )
+        )
 
     # The stamps always describe this run: main() rejects a declared value
     # for any of them under --circuit.
@@ -859,13 +1005,17 @@ def _run_circuit_check(
     provenance_context["circuit_checks"] = (
         ",".join(circuit_names) if circuit_names else "none"
     )
-    provenance_context["dem_buildable"] = context.dem is not None
     if dem_options:
         # A lowering option changes the DEM every DEM check sees, so the
         # report must say which ones were set.
         provenance_context["dem_options"] = ",".join(
             f"{key}={str(value).lower()}" for key, value in sorted(dem_options.items())
         )
+
+    # Lowering happens here, after the distance check, whatever that check
+    # did: "dem_buildable" then always reports a lowering that was attempted,
+    # and a circuit that cannot be lowered gets the error finding below.
+    provenance_context["dem_buildable"] = context.dem is not None
 
     if context.dem is None:
         circuit_results.append(
@@ -878,7 +1028,7 @@ def _run_circuit_check(
                 counter_example_data={"dem_error": context.dem_error},
             )
         )
-        for name in dict.fromkeys(canonical_check_name(n) for n in dem_names):
+        for name in dict.fromkeys(canonical_check_name(n) for n in remaining_dem_names):
             circuit_results.append(
                 PropertyResult(
                     name=name,
@@ -889,48 +1039,65 @@ def _run_circuit_check(
                 )
             )
         return Report(
-            results=circuit_results,
-            num_detectors=0,
-            num_observables=0,
-            num_error_mechanisms=0,
+            results=[*circuit_results, *circuit_distance_results],
             disabled_checks=ignored,
             profile=profile_name,
             context=provenance_context,
+            layer="circuit",
+            subject=CircuitSummary(
+                num_detectors=0,
+                num_observables=0,
+                num_error_mechanisms=0,
+                dem_buildable=False,
+            ),
         )
 
-    if not dem_names:
-        # Only circuit checks were selected: report the derived DEM's counts
-        # without running a (rejected) empty DEM battery.
-        dem_model = emlint.frontends.from_stim_dem(context.dem)
+    if not remaining_dem_names:
+        # Only circuit checks were selected:
+        # report the derived DEM's counts without running an empty DEM battery.
+        dem_model = (
+            context.model
+            if context.model is not None
+            else emlint.frontends.from_stim_dem(context.dem)
+        )
         return Report(
-            results=circuit_results,
-            num_detectors=len(dem_model.detectors),
-            num_observables=len(dem_model.observables),
-            num_error_mechanisms=len(dem_model.error_mechanisms),
+            results=[*circuit_results, *circuit_distance_results],
             disabled_checks=list(ignored),
             unknown_instructions=list(dem_model.unknown_instructions),
             profile=profile_name,
             context=provenance_context,
+            layer="circuit",
+            subject=CircuitSummary(
+                num_detectors=len(dem_model.detectors),
+                num_observables=len(dem_model.observables),
+                num_error_mechanisms=len(dem_model.error_mechanisms),
+                dem_buildable=True,
+            ),
         )
 
     dem_report = emlint.check(
         context.dem,
-        checks={name: _builtin(name) for name in dem_names},
+        checks={name: _builtin(name) for name in remaining_dem_names},
         context=provenance_context,
         profile=profile_name,
         disabled_checks=ignored,
         allow_severity_downgrade=allow_severity_downgrade,
     )
+
     return Report(
-        results=[*circuit_results, *dem_report.results],
-        num_detectors=dem_report.num_detectors,
-        num_observables=dem_report.num_observables,
-        num_error_mechanisms=dem_report.num_error_mechanisms,
+        results=[*circuit_results, *dem_report.results, *circuit_distance_results],
         disabled_checks=dem_report.disabled_checks,
         applied_overrides=dem_report.applied_overrides,
         unknown_instructions=dem_report.unknown_instructions,
         profile=dem_report.profile,
         context=dem_report.context,
+        layer="circuit",
+        subject=CircuitSummary(
+            num_detectors=dem_report.num_detectors,
+            num_observables=dem_report.num_observables,
+            num_error_mechanisms=dem_report.num_error_mechanisms,
+            dem_buildable=True,
+        ),
     )
 
 
@@ -1426,6 +1593,36 @@ def _run_relate_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -
     sys.exit(_exit_code(report, severity))
 
 
+def _run_equiv_cli(args: argparse.Namespace) -> int:
+    """Execute ``emlint equiv A B``; returns the exit code."""
+    from emlint.equiv.ladder import (
+        DEFAULT_TIME_BUDGET_S,
+        DEFAULT_TOLERANCE,
+        load_map,
+    )
+
+    try:
+        dmap, omap = load_map(args.map) if args.map else ({}, {})
+        result = emlint.equiv(
+            Path(args.first),
+            Path(args.second),
+            require=args.require,
+            detector_map=dmap,
+            observable_map=omap,
+            tolerance=DEFAULT_TOLERANCE if args.tolerance is None else args.tolerance,
+            search_relabelling=args.search_relabelling,
+            time_budget_s=(
+                DEFAULT_TIME_BUDGET_S if args.time_budget is None else args.time_budget
+            ),
+        )
+    # Stim raises IndexError for an unrecognized DEM instruction.
+    except (OSError, UnicodeDecodeError, ValueError, TypeError, IndexError) as exc:
+        print(f"emlint: error: unable to compare inputs: {exc}", file=sys.stderr)
+        return 3
+    _emit(result.to_json() if args.format == "json" else result.format_text())
+    return result.exit_code
+
+
 def main() -> None:
     parser = _build_parser()
     # Usage errors exit 3 for every subcommand (_ArgumentParser.error).
@@ -1441,6 +1638,9 @@ def main() -> None:
     if args.command == "relate":
         _run_relate_cli(args, parser)
         return
+
+    if args.command == "equiv":
+        sys.exit(_run_equiv_cli(args))
 
     try:
         settings = _project_settings(args.sources[0])
@@ -1562,6 +1762,8 @@ def main() -> None:
     if severity not in {"error", "warning", "info"}:
         _invalid_config("severity must be one of: error, warning, info")
 
+    if args.circuit_contracts is not None and not args.circuit:
+        parser.error("--circuit-contracts requires --circuit")
     if args.dem_option and args.localize is None and not args.circuit:
         parser.error("--dem-option requires --localize or --circuit")
     if args.pairing_tolerance is not None and args.localize is None:
@@ -1643,6 +1845,9 @@ def main() -> None:
             profile_obj=profile_obj,
             profile_name=profile_name,
         )
+        circuit_contracts = _load_circuit_contracts(
+            args.circuit_contracts, circuit_names
+        )
 
         def lint(target: _Target) -> "emlint.Report":
             return _run_circuit_check(
@@ -1654,6 +1859,7 @@ def main() -> None:
                 run_context=run_context,
                 allow_severity_downgrade=args.allow_severity_downgrade,
                 dem_options=dem_options,
+                circuit_contracts=circuit_contracts,
             )
 
     else:

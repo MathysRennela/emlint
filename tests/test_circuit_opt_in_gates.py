@@ -53,7 +53,7 @@ def _pairs(inst: stim.CircuitInstruction) -> list[tuple[int, int]]:
 
 
 def _first_operand_noise(circuit: stim.Circuit) -> stim.Circuit:
-    """Re-create cudaqx#606: two-qubit gate noise on the first operand only."""
+    """Re-create a real defect: two-qubit gate noise on the first operand only."""
     out = stim.Circuit()
     for inst in circuit.flattened():
         if isinstance(inst, stim.CircuitInstruction) and inst.name == "DEPOLARIZE2":
@@ -87,7 +87,7 @@ def _drop_one_depolarize2(circuit: stim.Circuit) -> stim.Circuit:
 
 
 def _drop_repeat_leading_tick(circuit: stim.Circuit) -> stim.Circuit:
-    """Re-create deltakit#281: a ``REPEAT`` body exported without its leading TICK."""
+    """Re-create a real defect: a ``REPEAT`` body exported without its leading TICK."""
     out = stim.Circuit()
     for item in circuit:
         if isinstance(item, stim.CircuitRepeatBlock):

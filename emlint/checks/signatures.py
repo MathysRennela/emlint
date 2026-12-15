@@ -27,8 +27,14 @@ from emlint.checks._common import (
 from emlint.checks._repeat import (
     _cross_scope_reduction,
     _decompositions_per_signature,
+    _effective_signature_states,
+    _format_repeat_tag,
+    _has_overlapping_components,
+    _has_repeat_blocks,
     _iter_repeat_templates,
-    _origin_mechanisms,
+    _locate_signature_locations,
+    _semantic_view,
+    _template_location,
     _template_multiplicity,
 )
 
@@ -98,6 +104,7 @@ def check_duplicates(
                   i.e., the signature map m ↦ (det(m), obs(m)) is injective.
     """
     _require_max_shown(max_shown)
+    has_repeats = _has_repeat_blocks(model)
     # One witness per repeat template (its first iteration, shifted), counted
     # once per iteration: a repeated target inside REPEAT 5 is five instances.
     repeated_templates = [
@@ -107,6 +114,17 @@ def check_duplicates(
     ]
     repeated = [t.mechanism.shifted(t.absolute_start) for t in repeated_templates]
     repeated_instances = sum(_template_multiplicity(t) for t in repeated_templates)
+    rep_locs = (
+        [_template_location(t) for t in repeated_templates]
+        if has_repeats and repeated_templates
+        else None
+    )
+    rep_tags = (
+        [_format_repeat_tag(loc) for loc in rep_locs] if rep_locs is not None else None
+    )
+    rep_loc_dicts = (
+        [loc.to_dict() for loc in rep_locs] if rep_locs is not None else None
+    )
     reduction = _cross_scope_reduction(model)
     duplicates = {
         signature: (state[0], state[1], state[2])
@@ -116,7 +134,11 @@ def check_duplicates(
     if not duplicates:
         if repeated:
             return _repeated_target_failure(
-                repeated, max_shown, instances=repeated_instances
+                repeated,
+                max_shown,
+                instances=repeated_instances,
+                repeat_locations=rep_loc_dicts,
+                repeat_tags=rep_tags,
             )
         return PropertyResult(
             name="duplicates",
@@ -197,6 +219,8 @@ def check_duplicates(
                 max_shown,
                 skipped_all_decomposed,
                 instances=repeated_instances,
+                repeat_locations=rep_loc_dicts,
+                repeat_tags=rep_tags,
             )
         message = "No duplicate mechanism signatures found."
         if skipped_all_decomposed:
@@ -212,13 +236,36 @@ def check_duplicates(
             severity="warning",
             message=message,
         )
+    dup_repeat_locs: list[dict[str, list[int]]] | None = None
+    if has_repeats:
+        all_dup_sigs = list(failing_duplicates)
+        located_dups = _locate_signature_locations(
+            model, all_dup_sigs, max_per_signature=2
+        )
+        dup_repeat_locs = []
+        annotated_lines: list[str] = []
+        for idx, (sig_key, group) in enumerate(zip(all_dup_sigs, groups)):
+            entries = located_dups.get(sig_key, [])
+            unique_locs = list(dict.fromkeys(loc for _m, loc in entries))
+            loc_dicts = [loc.to_dict() for loc in unique_locs]
+            if loc_dicts:
+                group["repeat_locations"] = loc_dicts
+                dup_repeat_locs.extend(loc_dicts)
+            if idx < len(lines):
+                if unique_locs:
+                    tag = " [" + ", ".join(loc.format() for loc in unique_locs) + "]"
+                    annotated_lines.append(lines[idx] + tag)
+                else:
+                    annotated_lines.append(lines[idx])
+        lines = annotated_lines
     counter = "\n".join(lines[:max_shown])
     if len(failing_duplicates) > max_shown:
         counter += f"\n(and {len(failing_duplicates) - max_shown} more)"
     if repeated:
         repeated_lines = [
             f"error({mech.probability}) repeats {' '.join(mech.repeated_targets)}"
-            for mech in repeated[:max_shown]
+            + (rep_tags[idx] if rep_tags is not None else "")
+            for idx, mech in enumerate(repeated[:max_shown])
         ]
         if len(repeated) > max_shown:
             repeated_lines.append(f"(and {len(repeated) - max_shown} more)")
@@ -233,14 +280,16 @@ def check_duplicates(
     mixed_clause = ""
     if mixed_groups:
         mixed_clause = (
-            f" {mixed_groups} of {len(failing_duplicates)} group(s) are mixed "
+            f" {mixed_groups * reduction.multiplicity} of "
+            f"{total_duplicate_signatures} group(s) are mixed "
             f"(mechanisms with different decomposition structures share only "
             f"the merged signature — distinct fault paths, not true duplicates)."
         )
     skipped_clause = ""
     if skipped_all_decomposed:
         skipped_clause = (
-            f" {skipped_all_decomposed} all-decomposed group(s) were treated as "
+            f" {skipped_all_decomposed * reduction.multiplicity} all-decomposed "
+            f"group(s) were treated as "
             f"intentional multi-decomposition and do not fail by default; pass "
             f"flag_mixed_decompositions=True to audit them."
         )
@@ -259,7 +308,7 @@ def check_duplicates(
         severity="warning" if repeated else "info",
         message=(
             f"Found {total_duplicate_signatures} duplicate mechanism signature(s) "
-            f"across {len(failing_duplicates) * reduction.multiplicity} distinct location(s). Distinct fault "
+            f"across {len(failing_duplicates)} distinct location(s). Distinct fault "
             f"paths can legitimately share a (detector, observable) signature "
             f"on multi-round circuit-level DEMs (signature collision); if this "
             f"DEM was assembled by concatenating sub-circuit DEMs, the same "
@@ -286,8 +335,10 @@ def check_duplicates(
             ),
             "mechanisms": all_dup_mechs,
             "signature_count": total_duplicate_signatures,
-            "location_count": len(failing_duplicates) * reduction.multiplicity,
-            "mixed_group_count": mixed_groups,
+            # Repeat-body positions, as in correctability and detectability;
+            # signature_count counts every instance.
+            "location_count": len(failing_duplicates),
+            "mixed_group_count": mixed_groups * reduction.multiplicity,
             "skipped_all_decomposed_count": skipped_all_decomposed
             * reduction.multiplicity,
             "scope_note": (
@@ -302,6 +353,20 @@ def check_duplicates(
                 for mech in repeated
             ],
             "groups": groups,
+            **(
+                {"repeated_target_repeat_locations": rep_loc_dicts}
+                if rep_loc_dicts is not None
+                else {}
+            ),
+            **(
+                {"repeat_locations": dup_repeat_locs}
+                if has_repeats and dup_repeat_locs
+                else (
+                    {"repeat_locations": rep_loc_dicts}
+                    if rep_loc_dicts is not None
+                    else {}
+                )
+            ),
         },
         hint=(
             "Hypothesis: mechanisms sharing a full signature in the same "
@@ -412,7 +477,7 @@ def check_correctability(
         cannot find conflicts. The check is cross-scope: ``_cross_scope_reduction`` uses
         an exact symbolic reduction when shifted iterations provably cannot collide, and
         otherwise falls back to the exact flattened stream; witnesses are recovered with
-        their repeat-iteration path (``_origin_mechanisms``).
+        their repeat block path and iteration (``_locate_signature_locations``).
 
         Property: ∀m, m' ∈ mechanisms, det(m) = det(m') → obs(m) = obs(m')
                   equivalently: the map det(m) ↦ obs(m) is well-defined (functional)
@@ -444,6 +509,9 @@ def check_correctability(
         transform-produced). Not meaningful on intermediate construction states
         where degeneracy-breaking or boundary mechanisms are not yet present.
     """
+    has_repeats = _has_repeat_blocks(model)
+    orig_model = model
+    model = _semantic_view(model)
     _require_max_shown(max_shown)
 
     def _format_witness_mechanism(mech):
@@ -458,7 +526,86 @@ def check_correctability(
         return _format_mech(mech)
 
     reduction = _cross_scope_reduction(model)
-    conflicts = reduction.conflicts
+
+    def _live_signature(sig: tuple[frozenset[int], frozenset[int]]) -> bool:
+        # A signature whose lines all have rate 0, or that flips nothing, is
+        # no fault: it cannot form a conflict.
+        if not (sig[0] or sig[1]):
+            return False
+        state = reduction.signature_states.get(sig)
+        if state is None:
+            return True
+        _count, folded, rates = state
+        return any(r != 0.0 for r in (rates if rates is not None else [folded]))
+
+    conflicts = {
+        dets: live
+        for dets, obs_set in reduction.conflicts.items()
+        if len(live := {obs for obs in obs_set if _live_signature((dets, obs))}) > 1
+    }
+    # The comparison above uses the decoder-facing union of ^ components. What
+    # a mechanism flips is the XOR of its components; the two differ only when
+    # components overlap (Stim never writes that). Then a pair with equal
+    # effective detector sets and different observables, a weight-2
+    # undetectable logical, can hide behind different unions. Compare
+    # effective sets too.
+    hidden: dict[frozenset[int], set[frozenset[int]]] = {}
+    if _has_overlapping_components(model):
+        by_dets: dict[frozenset[int], set[frozenset[int]]] = {}
+        for (dets, obs), (_n, _f, rates) in _effective_signature_states(model).items():
+            if (dets or obs) and any(r != 0.0 for r in rates):
+                by_dets.setdefault(dets, set()).add(obs)
+        hidden = {
+            dets: obs_sets
+            for dets, obs_sets in by_dets.items()
+            if len(obs_sets) > 1 and dets not in conflicts
+        }
+    if hidden and not conflicts:
+        lines = [
+            "effective syndrome {"
+            + (
+                " ".join(_det_label(d, model.detector_coords) for d in sorted(dets))
+                or "(no detectors)"
+            )
+            + "} maps to observable sets "
+            + ", ".join(
+                "{" + " ".join(f"L{o}" for o in sorted(obs)) + "}"
+                for obs in sorted(obs_sets, key=lambda o: sorted(o))
+            )
+            for dets, obs_sets in list(hidden.items())[:max_shown]
+        ]
+        counter = "; ".join(lines)
+        if len(hidden) > max_shown:
+            counter += f" (and {len(hidden) - max_shown} more)"
+        return PropertyResult(
+            name="correctability",
+            passed=False,
+            severity="warning",
+            message=(
+                f"Found {len(hidden)} syndrome(s) that map to more than one "
+                "distinct observable set once each mechanism's ^ components are "
+                "XOR-folded into the targets it actually flips. Overlapping "
+                "components hide them from the decoder-facing comparison, which "
+                "uses the union of components. A pair with equal effective "
+                "syndromes and different observables flips no detector together "
+                "but flips an observable: a weight-2 undetectable logical."
+            ),
+            counter_example=counter,
+            counter_example_data={
+                "cause": "overlapping_components_hide_conflict",
+                "effective_set_conflicts": [
+                    {
+                        "syndrome": sorted(dets),
+                        "observable_sets": [
+                            sorted(obs)
+                            for obs in sorted(obs_sets, key=lambda o: sorted(o))
+                        ],
+                    }
+                    for dets, obs_sets in hidden.items()
+                ],
+                "total_conflicts": len(hidden),
+            },
+        )
     # A conflict occurs when a syndrome (detector set) maps to more than one distinct observable set,
     # i.e. there exist at least two mechanisms m and m' such that det(m) = det(m') but obs(m) ≠ obs(m').
     if conflicts:
@@ -466,7 +613,15 @@ def check_correctability(
         signatures = {
             (dets, obs) for dets, obs_set in shown_conflicts for obs in obs_set
         }
-        origins = _origin_mechanisms(model, signatures)
+        raw_origins = _locate_signature_locations(
+            model,
+            signatures,
+            max_per_signature=max_shown + 1,
+            live_only=True,
+            source_model=orig_model,
+        )
+        per_sig_truncated = any(len(v) > max_shown for v in raw_origins.values())
+        origins = {sig: entries[:max_shown] for sig, entries in raw_origins.items()}
         lines = []
         for dets, obs_set in shown_conflicts:
             det_str = (
@@ -479,11 +634,18 @@ def check_correctability(
                 "{" + " ".join(f"L{o}" for o in sorted(obs)) + "}"
                 for obs in sorted(obs_set, key=lambda s: sorted(s))
             )
-            witness_text = ", ".join(
-                f"{_format_witness_mechanism(mech)} (iteration {path or (0,)})"
-                for obs in sorted(obs_set, key=lambda s: sorted(s))
-                for mech, path in origins.get((dets, obs), [])
-            )
+            if has_repeats:
+                witness_text = ", ".join(
+                    f"{_format_witness_mechanism(mech)}{_format_repeat_tag(loc)}"
+                    for obs in sorted(obs_set, key=lambda s: sorted(s))
+                    for mech, loc in origins.get((dets, obs), [])
+                )
+            else:
+                witness_text = ", ".join(
+                    f"{_format_witness_mechanism(mech)} (iteration {loc.iteration or (0,)})"
+                    for obs in sorted(obs_set, key=lambda s: sorted(s))
+                    for mech, loc in origins.get((dets, obs), [])
+                )
             lines.append(
                 f"syndrome {{{det_str}}} maps to observable sets {obs_variants}"
                 + (f"; witnesses: {witness_text}" if witness_text else "")
@@ -505,12 +667,20 @@ def check_correctability(
         conflicts_list = []
         for dets, obs_set in shown_conflicts:
             witnesses = [
-                {
-                    "mechanism": _format_witness_mechanism(mech),
-                    "iteration": list(path),
-                }
+                (
+                    {
+                        "mechanism": _format_witness_mechanism(mech),
+                        "block_path": list(loc.block_path),
+                        "iteration": list(loc.iteration),
+                    }
+                    if has_repeats
+                    else {
+                        "mechanism": _format_witness_mechanism(mech),
+                        "iteration": list(loc.iteration),
+                    }
+                )
                 for obs in sorted(obs_set, key=lambda s: sorted(s))
-                for mech, path in origins.get((dets, obs), [])
+                for mech, loc in origins.get((dets, obs), [])
             ]
             structures = set()
             for obs in obs_set:
@@ -553,7 +723,23 @@ def check_correctability(
                 "conflicts": conflicts_list,
                 "total_conflicts": total_conflicts,
                 "mixed_conflict_count": mixed_conflicts * reduction.multiplicity,
-                "witnesses_truncated": len(conflicts) > max_shown,
+                "witnesses_truncated": len(conflicts) > max_shown or per_sig_truncated,
+                **(
+                    {
+                        "effective_set_conflicts": [
+                            {
+                                "syndrome": sorted(dets),
+                                "observable_sets": [
+                                    sorted(obs)
+                                    for obs in sorted(obs_sets, key=lambda o: sorted(o))
+                                ],
+                            }
+                            for dets, obs_sets in hidden.items()
+                        ]
+                    }
+                    if hidden
+                    else {}
+                ),
             },
             hint=(
                 "Hypothesis: spatially distant conflicting mechanisms suggest "

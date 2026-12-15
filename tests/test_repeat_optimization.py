@@ -57,7 +57,11 @@ def _assert_same_oracle_result(check, model: ErrorModel) -> None:
     assert (optimized.counter_example_data is None) == (
         oracle.counter_example_data is None
     )
-    if check is check_sensitivity and not optimized.passed:
+    if (
+        check is check_sensitivity
+        and optimized.status == "verdict"
+        and not optimized.passed
+    ):
         assert (
             optimized.counter_example_data["detectors"]
             == oracle.counter_example_data["detectors"]
@@ -77,7 +81,9 @@ def _assert_same_oracle_result(check, model: ErrorModel) -> None:
             expected = {
                 _format_mech(scope.mechanism.shifted(scope.absolute_start))
                 for scope in _iter_scope_mechanisms(model)
-                if not scope.mechanism.detectors and scope.mechanism.observables
+                if not scope.mechanism.detectors
+                and scope.mechanism.observables
+                and scope.mechanism.probability != 0.0  # a rate-0 line never fires
             }
         assert set(optimized.counter_example_data["mechanisms"]) == expected
         assert set(oracle.counter_example_data["mechanisms"]) >= expected
@@ -389,7 +395,8 @@ def test_repeat_correctability_diagnostic_has_absolute_iteration_witness() -> No
         "error(0.2) D1 L1",
     }
     assert [w["iteration"] for w in conflict["witnesses"]] == [[1], []]
-    assert "iteration (1,)" in result.counter_example
+    assert "[REPEAT[0] iter 1]" in result.counter_example
+    assert "[top-level]" in result.counter_example
 
 
 def test_all_optimized_checks_use_the_same_flattened_oracle_contract() -> None:
@@ -442,7 +449,7 @@ def test_nested_template_data_matches_flattened_oracle() -> None:
 
 def test_nested_checks_match_flattened_oracle() -> None:
     inner = RepeatBlock(
-        (ErrorMechanism(0.0, frozenset({1}), frozenset({0})),),
+        (ErrorMechanism(0.1, frozenset({1}), frozenset({0})),),
         2,
         -1,
         4,
@@ -610,7 +617,8 @@ def test_nested_repeat_created_correctability_conflict_has_paths() -> None:
     assert result.counter_example_data["witnesses_truncated"] is False
     conflict = result.counter_example_data["conflicts"][0]
     assert {tuple(w["iteration"]) for w in conflict["witnesses"]} == {(), (0,)}
-    assert "iteration (0,)" in result.counter_example
+    assert "[REPEAT[0] iter 0]" in result.counter_example
+    assert "[top-level]" in result.counter_example
     assert any(w["iteration"] == [] for w in conflict["witnesses"])
 
 
@@ -1354,3 +1362,198 @@ def test_symbolic_reduction_matches_exact_with_nonzero_start_offset():
         detectors=set(range(30)), observables=set(), error_mechanisms=[block]
     )
     _assert_symbolic_matches_exact(model)
+
+
+def _random_repeat_dem(rng) -> str:
+    """Random DEM text with nested REPEAT blocks, non-negative shifts (including
+    zero), count-0 blocks, `^` components, zero rates and repeated targets."""
+
+    def mech() -> str:
+        p = rng.choice([0.0, 0.01, 0.2, 0.45])
+        comps = []
+        for _ in range(rng.randint(1, 2)):
+            dets = [f"D{rng.randint(0, 5)}" for _ in range(rng.randint(0, 4))]
+            obs = [f"L{rng.randint(0, 2)}" for _ in range(rng.randint(0, 1))]
+            comps.append(" ".join(dets + obs) or "L0")
+        return f"error({p}) " + " ^ ".join(comps)
+
+    def block(depth: int) -> list[str]:
+        lines = [mech() for _ in range(rng.randint(1, 3))]
+        if depth < 2 and rng.random() < 0.6:
+            count = rng.choice([0, 1, 2, 3])
+            body = block(depth + 1)
+            shift = rng.randint(0, 4)
+            lines.append(f"repeat {count} {{")
+            lines += ["    " + line for line in body]
+            lines.append(f"    shift_detectors {shift}")
+            lines.append("}")
+        return lines
+
+    return "\n".join(block(0)) + "\n"
+
+
+def _repeat_and_flat(text: str) -> tuple[ErrorModel, ErrorModel]:
+    from emlint.frontends import from_stim_dem
+
+    model = from_stim_dem(stim.DetectorErrorModel(text))
+    return model, _flat_model(model)
+
+
+def test_mechanism_arity_templates_match_flattened_oracle() -> None:
+    """REPEAT_INVARIANCE_PROOF.md section 9: the arity predicate is
+    shift-invariant, so the template path equals the flattened model."""
+    import random
+
+    from emlint.checks import check_mechanism_arity
+
+    rng = random.Random(20261207)
+    checked = 0
+    for _ in range(300):
+        model, flat = _repeat_and_flat(_random_repeat_dem(rng))
+        opt, ora = check_mechanism_arity(model), check_mechanism_arity(flat)
+        assert (opt.passed, opt.severity, opt.status) == (
+            ora.passed,
+            ora.severity,
+            ora.status,
+        )
+        if not opt.passed:
+            checked += 1
+            od, rd = opt.counter_example_data, ora.counter_example_data
+            for key in ("hyperedge_count", "max_arity", "max_folded_arity"):
+                assert od[key] == rd[key], key
+            assert od["arity_histogram"] == rd["arity_histogram"]
+            # one witness per location, each a real flattened instance
+            assert set(od["mechanisms"]) <= set(rd["mechanisms"])
+    assert checked > 20
+
+
+def test_observable_independence_templates_match_flattened_oracle() -> None:
+    """REPEAT_INVARIANCE_PROOF.md section 11: observable IDs are not shifted,
+    so one column per template gives the flattened rank and dependencies."""
+    import random
+
+    from emlint.checks import check_observable_independence
+
+    rng = random.Random(7)
+    dependent = 0
+    for _ in range(300):
+        model, flat = _repeat_and_flat(_random_repeat_dem(rng))
+        opt = check_observable_independence(model)
+        ora = check_observable_independence(flat)
+        assert (opt.passed, opt.severity, opt.status, opt.message) == (
+            ora.passed,
+            ora.severity,
+            ora.status,
+            ora.message,
+        )
+        assert opt.counter_example_data == ora.counter_example_data
+        dependent += not opt.passed
+    assert dependent > 20
+
+
+def test_zero_stride_collapse_matches_flattened_oracle() -> None:
+    """REPEAT_INVARIANCE_PROOF.md section 12: with every stride zero, the
+    collapsed stream repeats identical mechanisms only, so connectivity and
+    boundary_symmetry results equal the flattened ones, and mechanism_time_span
+    has the same status and coverage disclosure (weighted counts)."""
+    import math
+    import random
+
+    from emlint.checks import (
+        check_boundary_symmetry,
+        check_connectivity,
+        check_mechanism_time_span,
+    )
+
+    rng = random.Random(12)
+    n = 12
+
+    def mech() -> ErrorMechanism:
+        dets = frozenset(rng.sample(range(n), rng.randint(1, 3)))
+        r = rng.random()
+        obs = frozenset({0}) if r < 0.2 else frozenset({1}) if r < 0.4 else frozenset()
+        return ErrorMechanism(0.01, dets, obs)
+
+    def items(depth: int) -> list[ErrorMechanism | RepeatBlock]:
+        out: list[ErrorMechanism | RepeatBlock] = [
+            mech() for _ in range(rng.randint(1, 3))
+        ]
+        if depth < 2 and rng.random() < 0.7:
+            out.append(
+                RepeatBlock(tuple(items(depth + 1)), rng.choice([1, 2, 5, 40]), 0, 0)
+            )
+        return out
+
+    evaluated = 0
+    for _ in range(200):
+        coords: dict[int, tuple[float, ...]] = {}
+        for d in range(n):
+            r = rng.random()
+            if r < 0.75:
+                coords[d] = (float(d % 3), float(d // 6), float(d // 3))
+            elif r < 0.85:
+                coords[d] = (math.nan, 0.0, float(d // 3))
+        tree = items(0)
+        # Two observables, so boundary_symmetry is evaluated, not skipped.
+        model = ErrorModel(set(range(n)), {0, 1}, tree, detector_coords=coords)
+        flat = ErrorModel(
+            set(range(n)), {0, 1}, list(model.flattened()), detector_coords=coords
+        )
+        for check, kw in (
+            (check_connectivity, {}),
+            (check_boundary_symmetry, {}),
+            (check_mechanism_time_span, {"round_axis": 2}),
+        ):
+            a, b = check(model, **kw), check(flat, **kw)
+            assert (a.passed, a.severity, a.status) == (b.passed, b.severity, b.status)
+            if check is check_boundary_symmetry and a.status != "skipped":
+                evaluated += 1
+            # A failing time-span verdict counts distinct locations, not
+            # instances (the template convention); everything else matches.
+            if not (
+                check is check_mechanism_time_span
+                and a.status == "verdict"
+                and not a.passed
+            ):
+                assert a.message == b.message
+    assert evaluated > 100
+
+
+def test_symbolic_cross_scope_reduction_matches_flattened_oracle() -> None:
+    """REPEAT_INVARIANCE_PROOF.md section 13: on the one shape the symbolic
+    reduction accepts (a single top-level repeat with a flat body), duplicates
+    and correctability equal their flattened results."""
+    import random
+
+    from emlint.checks._repeat import _symbolic_cross_scope_reduction
+
+    rng = random.Random(99)
+    symbolic = 0
+    for _ in range(400):
+        body = []
+        for _ in range(rng.randint(1, 4)):
+            dets = frozenset(rng.sample(range(6), rng.randint(1, 3)))
+            obs = frozenset({rng.randint(0, 1)}) if rng.random() < 0.5 else frozenset()
+            body.append(ErrorMechanism(rng.choice([0.01, 0.1, 0.3]), dets, obs))
+        if rng.random() < 0.3:
+            body.append(body[0])  # a within-iteration duplicate signature
+        stride = rng.choice([0, 1, 2, 3, 7])
+        count = rng.choice([0, 1, 2, 5])
+        n = 6 + stride * max(count - 1, 0)
+        model = ErrorModel(
+            set(range(n)), {0, 1}, [RepeatBlock(tuple(body), count, stride, 0)]
+        )
+        flat = ErrorModel(set(range(n)), {0, 1}, list(model.flattened()))
+        symbolic += _symbolic_cross_scope_reduction(model) is not None
+        for check in (check_duplicates, check_correctability):
+            a, b = check(model), check(flat)
+            assert (a.passed, a.severity, a.status) == (b.passed, b.severity, b.status)
+            if a.counter_example_data and b.counter_example_data:
+                # Totals count every instance on both paths; witness lists and
+                # "distinct location" wording follow the repeat-body-position
+                # convention, so they are not compared.
+                for key in ("total_conflicts", "signature_count", "instance_count"):
+                    assert a.counter_example_data.get(
+                        key
+                    ) == b.counter_example_data.get(key), key
+    assert symbolic > 100

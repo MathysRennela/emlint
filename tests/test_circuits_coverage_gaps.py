@@ -576,7 +576,7 @@ def test_too_many_heralded_qubits_still_reports_structural_failure(dk):
 
 
 # ---------------------------------------------------------------------------
-# #311: vacuous passes are skipped; hook-excess duplicate-pair wording
+# Vacuous passes are skipped; hook-excess duplicate-pair wording
 # ---------------------------------------------------------------------------
 
 _NOISELESS_311 = "R 0 1\nCX 0 1\nM 0 1\nDETECTOR rec[-1] rec[-2]\n"

@@ -26,9 +26,9 @@ detector error models (DEMs). It finds structural bugs in a DEM, such as an
 error that flips a logical observable without triggering any detector, in
 milliseconds and before you spend hours on simulation.
 
-> **Versions:** v0.2.7 is the latest version on PyPI, so `pip install emlint`
+> **Versions:** v0.2.8 is the latest version on PyPI, so `pip install emlint`
 > installs it. v0.2.6 was published on GitHub only, as the tag `v0.2.6-dev`.
-> If you upgrade from 0.2.5, read both the 0.2.6 and 0.2.7 entries of the
+> If you upgrade from 0.2.5, read the 0.2.6, 0.2.7 and 0.2.8 entries of the
 > [changelog](https://github.com/MathysRennela/emlint/blob/main/CHANGELOG.md). emlint is pre-1.0: the command line, exit codes
 > and report formats are the supported surface, and a minor release can still
 > change them ([stability policy](https://github.com/MathysRennela/emlint/blob/main/docs/stability.md)).
@@ -201,7 +201,7 @@ GitHub code scanning, and a pre-commit hook:
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/MathysRennela/emlint
-    rev: v0.2.7
+    rev: v0.2.8
     hooks:
       - id: emlint-errors-only
 ```
@@ -262,7 +262,7 @@ If you use emlint in your work, please cite the repository:
   title        = {emlint: a static linter for Stim Detector Error Models},
   author       = {Mathys Rennela},
   year         = {2026},
-  version      = {0.2.7},
+  version      = {0.2.8},
   publisher    = {Mathys Rennela},
   url          = {https://github.com/MathysRennela/emlint},
   license      = {Apache-2.0}

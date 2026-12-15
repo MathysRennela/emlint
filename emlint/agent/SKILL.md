@@ -90,6 +90,7 @@ error. Missing context that a role or profile demands yields `inconclusive`
   `--severity info`.
 - The circuit mode is opt-in and outside the stability promise. The code layer runs only through the CLI
   (`emlint check --codes`), not through the MCP server. DEM results carry a
-  stable `rule_id` (`DEM*`); circuit results have no rule ID yet.
+  stable `rule_id` (`DEM*`), circuit results carry `CIRC*` (renumberable until
+  v0.3.0), and code results carry `QEC*`.
 
 Full guide: `docs/agent-integration.md` in the emlint repository.

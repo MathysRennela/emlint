@@ -88,7 +88,7 @@ def _flip_name(op_name: str, role: str) -> str | None:
 def classify_tick_layers(
     circuit: stim.Circuit,
 ) -> list[dict[int, tuple[frozenset[str], tuple[str, ...]]]]:
-    """DEMVal Construction C tick-layer qubit classification.
+    """Classify every active qubit of every tick layer by the operation on it.
 
     For every tick layer of ``circuit.flattened()``, map each active qubit to
     its classes (``2q``, ``1q``, ``meas``, ``reset``, ``idle``) and the names of
@@ -340,11 +340,10 @@ def check_noise_model_intent(
     Metric moved: logical error rate p_L (dropped two-qubit or measurement
     noise raised it on 8 of 12 measured pairs), calibration error
 
-    Absorbs ``idle_error_coverage`` (the ``idle`` class). Refined with DEMVal
-    Construction C's tick-layer qubit classification (arXiv:2611.20501v1): in
-    every tick layer of the flattened circuit, each active qubit is classified
-    ``2q`` (operand of a two-qubit unitary), ``1q`` (single-qubit unitary),
-    ``meas``, ``reset`` (``MR`` is both) or ``idle`` (active but untouched); see
+    Absorbs ``idle_error_coverage`` (the ``idle`` class). In every tick layer
+    of the flattened circuit, each active qubit is classified ``2q`` (operand
+    of a two-qubit unitary), ``1q`` (single-qubit unitary), ``meas``,
+    ``reset`` (``MR`` is both) or ``idle`` (active but untouched); see
     ``classify_tick_layers``.
 
     ``expected_noise`` maps each class to a list of ``(channel, args)`` entries
@@ -874,6 +873,59 @@ def _merged_after(first: list[int], second: list[int], k: int) -> Iterator[int]:
             j += 1
 
 
+def _detect_noise_before_operations(
+    insts: list[stim.CircuitInstruction],
+) -> dict[str, int | str] | None:
+    """Detect circuits that place single-qubit noise before every operation.
+
+    Under a noise-before convention (such as ScaLERQEC's single-qubit
+    independent depolarizing model), each gate, reset and measurement
+    is preceded by single-qubit noise on all its operands and no trailing noise
+    follows the final operation on any qubit. Because this check examines a
+    window *after* each two-qubit gate, such a circuit would otherwise attribute
+    the next operation's pre-noise to the preceding gate.
+
+    Returns diagnostic metadata when every non-noise operation in *insts* is
+    immediately preceded by effective single-qubit noise on all its operands,
+    at least one entangling two-qubit pair is present, no two-qubit or
+    correlated noise appears, and no single-qubit noise trails after the final
+    operation on any qubit. Returns ``None`` otherwise (exiting on the first
+    unpreceded operation or multi-qubit noise channel).
+    """
+    pending_1q: set[int] = set()
+    ops_checked = 0
+    entangling_pairs = 0
+    for inst in insts:
+        nm = inst.name
+        if nm in _ANNOTATIONS or nm == "TICK":
+            continue
+        if _is_noise(nm):
+            args = tuple(inst.gate_args_copy())
+            if not _noise_has_effect(nm, args):
+                continue
+            if _gd(nm).is_single_qubit_gate:
+                pending_1q.update(_qubits_of(inst))
+            else:
+                return None
+            continue
+        qs = set(_qubits_of(inst))
+        if not qs:
+            continue
+        if not qs.issubset(pending_1q):
+            return None
+        ops_checked += 1
+        if _is_entangling_2q(nm):
+            entangling_pairs += len(_pairs_of(inst))
+        pending_1q.difference_update(qs)
+    if entangling_pairs == 0 or ops_checked == 0 or pending_1q:
+        return None
+    return {
+        "noise_placement": "before_operations",
+        "ops_checked": ops_checked,
+        "entangling_pairs": entangling_pairs,
+    }
+
+
 def check_two_qubit_noise_operand_symmetry(
     circuit: object, max_shown: int = _MAX_SHOWN
 ) -> PropertyResult:
@@ -882,8 +934,9 @@ def check_two_qubit_noise_operand_symmetry(
     Metric moved: logical error rate p_L (a measured rise on 2 of 6 seeded
     re-creations at d <= 5), calibration error
 
-    Inspired by a real failure (DEMVal, arXiv:2611.20501v1): two-qubit gate noise
-    was attached only to the first operand of ``CX``.
+    Inspired by a real failure, found by J. Luo and Y. Suzuki (DEMVal,
+    arXiv:2611.20501): a compiler attached two-qubit gate noise only to the
+    first operand of ``CX``.
 
     For each pair of a two-qubit entangling unitary (``SWAP`` excluded), the
     window is the noise that follows the gate up to the next ``TICK`` or the
@@ -909,16 +962,19 @@ def check_two_qubit_noise_operand_symmetry(
     single-qubit noise right before an operand's reset is excluded too: the
     reset discards it. Opt-in circuit
     check, severity ``warning``; ``inconclusive`` when the flattened circuit
-    exceeds 1,000,000 instructions.
+    exceeds 1,000,000 instructions, or when single-qubit noise consistently
+    sits immediately before operations rather than after them.
 
     Property: ∀ entangling pair (a, b): 2q-noise(a, b) ≠ ∅ ∨ noise1(a) = noise1(b).
 
     Unsupported behavior / scope: meaningful on noisy circuits whose gate
     noise is meant to be operand-symmetric (a DEM input is ``skipped``; so is
     a circuit with no entangling pair, or with no noise after any of them).
-    Incompleteness: noise placed before the gate is not attributed to it;
-    deliberately asymmetric noise models (for example a noisier control)
-    are flagged.
+    Incompleteness: noise placed before the gate is not attributed to it — when
+    single-qubit noise consistently precedes every gate, reset and measurement
+    with no trailing noise, the check returns ``inconclusive`` instead of
+    assessing operand symmetry; deliberately asymmetric noise models (for
+    example a noisier control) are flagged.
     """
     name = "two_qubit_noise_operand_symmetry"
     real = _prelude(name, circuit, max_shown, "warning")
@@ -928,6 +984,15 @@ def check_two_qubit_noise_operand_symmetry(
     if too_large is not None:
         return too_large
     insts = [i for i in real.flattened() if isinstance(i, stim.CircuitInstruction)]
+    noise_before = _detect_noise_before_operations(insts)
+    if noise_before is not None:
+        return _inconclusive(
+            name,
+            "warning",
+            "single-qubit noise is placed before operations; operand symmetry "
+            "is not assessed.",
+            noise_before,
+        )
     findings: list[dict[str, Any]] = []
     pairs_checked = 0
     noisy_pairs = 0

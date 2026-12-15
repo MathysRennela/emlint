@@ -165,6 +165,7 @@ def test_imbalanced_observable_distances_fail():
         "distances": {0: 0, 1: 2},
         "imbalance": 2,
         "max_imbalance": 0,
+        "dropped_detector_free_components": 0,
     }
 
 
@@ -390,3 +391,62 @@ def test_long_boundary_free_ring_logical_is_exact():
         ],
     )
     assert _observable_distances(model) == {0: n}
+
+
+# ---------------------------------------------------------------------------
+# Detector-free components of decomposed mechanisms
+# ---------------------------------------------------------------------------
+
+
+def test_detector_free_component_is_not_a_zero_distance_logical():
+    # Stim's decompose_errors can emit a component
+    # with observables and no detectors (``... ^ L1``). Read as an edge, it
+    # made L1 reachable at cost 0. Stim's shortest_graphlike_error and
+    # PyMatching both ignore it, so the decoder-facing distance of L1 is the
+    # one through detected faults: 3, like L0.
+    first = _surface_dem(3, observable=0)
+    second = _surface_dem(3, observable=1)
+    # The extra lines go before the shift, so D0 to D2 are in the first patch.
+    dem = (
+        first
+        + stim.DetectorErrorModel("error(0.001) D0 D1 ^ L1")
+        + stim.DetectorErrorModel(f"shift_detectors {first.num_detectors}\n{second}")
+    )
+    result = check_boundary_symmetry(from_stim_dem(dem))
+    assert result.passed, result.message
+    assert "L0=3, L1=3" in result.message
+    assert "1 detector-free observable component(s)" in result.message
+
+
+def test_dropped_detector_free_components_are_counted_on_failure():
+    first = _surface_dem(3, observable=0)
+    second = _surface_dem(5, observable=1)
+    # The extra lines go before the shift, so D0 to D2 are in the first patch.
+    dem = (
+        first
+        + stim.DetectorErrorModel("error(0.001) D0 D1 ^ L1\nerror(0.001) D0 D1 ^ L0 L1")
+        + stim.DetectorErrorModel(f"shift_detectors {first.num_detectors}\n{second}")
+    )
+    r = assert_failed(check_boundary_symmetry(from_stim_dem(dem)))
+    assert r.status == "verdict"
+    assert r.counter_example_data["distances"] == {0: 3, 1: 5}
+    assert r.counter_example_data["dropped_detector_free_components"] == 2
+
+
+def test_all_detector_free_decomposition_still_reads_distance_zero():
+    # A mechanism whose components all lack detectors flips its observables
+    # undetected as a whole: a real distance-0 logical, kept.
+    first = _surface_dem(3, observable=0)
+    second = _surface_dem(3, observable=1)
+    # The extra lines go before the shift, so D0 to D2 are in the first patch.
+    dem = (
+        first
+        + stim.DetectorErrorModel("error(0.001) L1 ^ L1 L0")
+        + stim.DetectorErrorModel(f"shift_detectors {first.num_detectors}\n{second}")
+    )
+    # Both observables sit in detector-free components only, so both read 0
+    # (balanced); nothing is dropped.
+    r = check_boundary_symmetry(from_stim_dem(dem))
+    assert r.passed, r.message
+    assert "L0=0, L1=0" in r.message
+    assert "detector-free" not in r.message

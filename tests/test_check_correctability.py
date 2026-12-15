@@ -331,13 +331,13 @@ def test_provenance_is_indexed_only_for_rendered_conflicts(monkeypatch):
         mechs.append(_mech(0.1, detectors=frozenset({i}), observables=frozenset({1})))
 
     captured = []
-    original = signatures_module._origin_mechanisms
+    original = signatures_module._locate_signature_locations
 
-    def capture(model, signatures):
+    def capture(model, signatures, **kwargs):
         captured.append(signatures)
-        return original(model, signatures)
+        return original(model, signatures, **kwargs)
 
-    monkeypatch.setattr(signatures_module, "_origin_mechanisms", capture)
+    monkeypatch.setattr(signatures_module, "_locate_signature_locations", capture)
     result = assert_failed(check_correctability(_model(*mechs)))
 
     assert len(captured) == 1
@@ -708,5 +708,5 @@ def test_correctability_witness_iteration_inside_repeat():
         detectors=set(range(5)), observables={1, 2}, error_mechanisms=[block]
     )
     result = assert_failed(check_correctability(model))
-    assert "iteration (1,)" in result.counter_example
-    assert "iteration (0,)" in result.counter_example
+    assert "[REPEAT[0] iter 1]" in result.counter_example
+    assert "[REPEAT[0] iter 0]" in result.counter_example

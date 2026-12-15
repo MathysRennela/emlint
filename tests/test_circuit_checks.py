@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
+from pathlib import Path
+
 import stim
 from hypothesis import example, given, settings
 import hypothesis.strategies as st
 
 from helpers import assert_failed
 from emlint.circuits import (
+    CIRCUIT_CHECK_SPECS,
     CIRCUIT_CHECKS,
+    CIRCUIT_RULE_IDS,
     check_record_lookback,
     check_irreducible_hook_excess,
     check_noiseless_detector_determinism,
@@ -423,3 +430,112 @@ def test_rec_drift_wrong_pairing_form_flags_nondeterministic_detector() -> None:
     assert det.status == "verdict"
     assert det.severity == "error"
     assert "D0" in det.counter_example
+
+
+# ---------------------------------------------------------------------------
+# Import isolation
+# ---------------------------------------------------------------------------
+
+
+def test_core_and_cli_import_do_not_load_circuits() -> None:
+    for mod in ("emlint", "emlint.cli"):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    f"import sys, {mod}; "
+                    "loaded = [m for m in sys.modules if m == 'emlint.circuits' "
+                    "or m.startswith('emlint.circuits.')]; "
+                    "assert not loaded, f'unexpected circuit import: {loaded}'"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{mod}: {proc.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# CIRC* rule IDs
+# ---------------------------------------------------------------------------
+
+
+def test_circuit_rule_ids_are_flat_registry_order_sequence() -> None:
+    expected = {
+        name: f"CIRC{idx:03d}" for idx, name in enumerate(CIRCUIT_CHECK_SPECS, start=1)
+    }
+    assert CIRCUIT_RULE_IDS == expected
+    assert len(CIRCUIT_RULE_IDS) == 11
+    for name, spec in CIRCUIT_CHECK_SPECS.items():
+        assert spec.rule_id == CIRCUIT_RULE_IDS[name]
+
+
+def test_every_circuit_check_stamps_its_circ_rule_id() -> None:
+    circuit = stim.Circuit("M 0\nM 0\nDETECTOR rec[-1] rec[-2]")
+    for name, fn in CIRCUIT_CHECKS.items():
+        expected = CIRCUIT_RULE_IDS[name]
+        assert fn(circuit).rule_id == expected, (name, "normal")
+        assert fn("error(0.01) D0").rule_id == expected, (name, "non-circuit")
+        assert fn(circuit, 0).rule_id == expected, (name, "bad-max-shown")
+
+    # Explicit failing and inconclusive paths on direct-PropertyResult checks.
+    assert check_record_lookback(stim.Circuit(_REC_TOO_DEEP)).rule_id == "CIRC001"
+    assert (
+        check_noiseless_detector_determinism(stim.Circuit(_NONDETERMINISTIC)).rule_id
+        == "CIRC002"
+    )
+    assert (
+        check_noiseless_detector_determinism(stim.Circuit("M 0")).rule_id == "CIRC002"
+    )
+    assert (
+        check_noiseless_detector_determinism(stim.Circuit(_REC_TOO_DEEP)).rule_id
+        == "CIRC002"
+    )
+    assert (
+        check_noiseless_detector_determinism(
+            stim.Circuit("M 0\nDETECTOR rec[-1]")
+        ).rule_id
+        == "CIRC002"
+    )
+
+
+def test_circuit_rule_ids_reach_text_json_and_sarif(tmp_path: Path) -> None:
+    from emlint.cli import main
+
+    bad = tmp_path / "bad.stim"
+    bad.write_text(_NONDETERMINISTIC + "\n", encoding="utf-8")
+
+    def _run_cli(args: list[str]) -> tuple[str, int]:
+        proc = subprocess.run(
+            [sys.executable, "-m", "emlint.cli", *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc.stdout, proc.returncode
+
+    text, rc_text = _run_cli(["check", str(bad), "--circuit"])
+    assert rc_text == 1
+    assert "[CIRC001] record_lookback:" in text
+    assert "[CIRC002] noiseless_detector_determinism:" in text
+    assert "[CIRC003] irreducible_hook_excess:" in text
+
+    raw_json, rc_json = _run_cli(["check", str(bad), "--circuit", "--format", "json"])
+    assert rc_json == 1
+    payload = json.loads(raw_json)
+    by_name = {r["name"]: r for r in payload["results"]}
+    assert by_name["record_lookback"]["rule_id"] == "CIRC001"
+    assert by_name["noiseless_detector_determinism"]["rule_id"] == "CIRC002"
+    assert by_name["irreducible_hook_excess"]["rule_id"] == "CIRC003"
+
+    raw_sarif, rc_sarif = _run_cli(
+        ["check", str(bad), "--circuit", "--format", "sarif"]
+    )
+    assert rc_sarif == 1
+    sarif = json.loads(raw_sarif)
+    run = sarif["runs"][0]
+    sarif_ids = {r["ruleId"] for r in run["results"]}
+    assert "CIRC002" in sarif_ids
+    assert main is not None

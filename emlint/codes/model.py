@@ -9,7 +9,8 @@ check needs them. No NumPy dependency is required.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 import stim
 
@@ -71,6 +72,20 @@ class CodeModel:
     logical_z: tuple[stim.PauliString, ...] = ()
     k_claimed: int | None = None
     d_claimed: int | None = None
+    _analysis_cache: _GeneratorAnalysis | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _commutativity_cache: Any = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def _stabilizer_analysis(self) -> _GeneratorAnalysis:
+        """Cached GF(2) echelon analysis of ``self.stabilizers``."""
+        cached = self._analysis_cache
+        if cached is None:
+            cached = _analyse(self.stabilizers, self.n)
+            object.__setattr__(self, "_analysis_cache", cached)
+        return cached
 
     def __post_init__(self) -> None:
         if isinstance(self.n, bool) or not isinstance(self.n, int) or self.n < 0:
@@ -101,12 +116,14 @@ class CodeModel:
 
 def _vec(p: stim.PauliString, n: int) -> int:
     x = z = 0
-    for i in range(n):
-        v = p[i]  # 0=I, 1=X, 2=Y, 3=Z
-        if v == 1 or v == 2:
-            x |= 1 << i
-        if v == 2 or v == 3:
-            z |= 1 << i
+    for i in p.pauli_indices("X"):
+        x |= 1 << i
+    for i in p.pauli_indices("Y"):
+        bit = 1 << i
+        x |= bit
+        z |= bit
+    for i in p.pauli_indices("Z"):
+        z |= 1 << i
     return x | (z << n)
 
 
@@ -202,11 +219,16 @@ def _sign_str(p: stim.PauliString) -> str:
 
 
 def _anticommuting_pairs(vecs: tuple[int, ...], n: int) -> list[tuple[int, int]]:
+    mask = (1 << n) - 1
+    xs = [v & mask for v in vecs]
+    zs = [v >> n for v in vecs]
+    m = len(vecs)
     out = []
-    for i in range(len(vecs)):
-        vi = vecs[i]
-        for j in range(i + 1, len(vecs)):
-            if _anti(vi, vecs[j], n):
+    for i in range(m):
+        xi = xs[i]
+        zi = zs[i]
+        for j in range(i + 1, m):
+            if ((xi & zs[j]) ^ (zi & xs[j])).bit_count() & 1:
                 out.append((i, j))
     return out
 

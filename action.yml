@@ -43,7 +43,7 @@ inputs:
     required: false
     default: "true"
   emlint-version:
-    description: Optional emlint version specifier, for example ==0.2.7; empty installs the latest release from PyPI
+    description: Optional emlint version specifier, for example ==0.2.8; empty installs the latest release from PyPI
     required: false
     default: ""
   python-version:

@@ -12,7 +12,11 @@ the [debugging guide](debugging.md). For the mathematical definitions, see
 
 **Severity.** Every failing result has one of three severities:
 
-- `error`: a definite defect in the DEM. Exit code `1`.
+- `error`: the DEM breaks a hypothesis the check names (an intent check) or a
+  convention every consumer relies on (a representation check); see
+  [Levels](#levels). Exit code `1`. Every well-formed DEM is the correct DEM of
+  some circuit, so an `error` is a defect relative to that hypothesis or
+  convention, not relative to the DEM alone.
 - `warning`: a likely defect that can also be intentional. Exit code `2`.
 - `info`: a note. It never changes the exit code; show it with
   `--severity info`.
@@ -30,6 +34,66 @@ default battery (`DEFAULT_CHECKS`, 12 checks). Three checks are opt-in
 (`OPT_IN_CHECKS`): `boundary_symmetry`, `mechanism_arity` and `distance`. Run
 an opt-in check with `--only NAME` (or `--check NAME`), or through a profile
 that lists it. All 15 checks are in `ALL_CHECKS`.
+
+**Lines that can never fire.** A line with rate 0 never fires, and a line
+whose targets cancel (`error(0.1) D0 D0`) flips nothing; neither changes the
+noise the DEM describes. Checks that judge that noise (`detectability`,
+`sensitivity`, `observable_coverage`, `correctability`,
+`high_probability_mechanisms`, `observable_independence`,
+`detector_redundancy`, `mechanism_time_span`, `connectivity`, `distance`)
+ignore such lines: `error(0) L0` does not make `L0` covered, and it is not an
+undetectable logical. A DEM whose lines are all of this kind is skipped by
+those checks, like a DEM with no lines. The checks about how the DEM is
+written (`probability_bounds`, `null_mechanism`, `duplicates`,
+`mechanism_arity`, `boundary_symmetry`) still see every line, and
+`probability_bounds` fails a rate of 0. Two lines of rate exactly 1 on the
+same effective target set also cancel (`error(1) L0` written twice never flips
+`L0`), so the semantic and intent checks count them in pairs as rate 0, also
+when the pair only meets across `REPEAT` iterations; `probability_bounds`
+warns on each.
+
+<a id="levels"></a>**Levels.** Each check works at one of three levels, declared as
+`CheckSpec.level` and listed by the `list_checks` tool of the MCP server:
+
+- `representation`: how the DEM is written (rates as written, repeated
+  targets, `^` hints). A failure breaks the convention of the named consumer.
+- `semantic`: only the distribution over detector and observable flips that
+  the DEM describes. The result does not change under any rewrite that keeps
+  that distribution, such as splitting a line into two lines whose rates fold
+  to the original, dropping `^` hints or reordering lines.
+- `intent`: a semantic check whose failure refutes a hypothesis about the
+  circuit the DEM comes from. It promises the same invariance.
+
+The semantic promise holds for rates in `[0, 1/2)`. At `1/2` and above, DEMs
+written differently can describe the same distribution in ways the checks do
+not see (`error(0.5) D0 L0` with `error(0.5) L1` describes the same
+distribution as `error(0.5) D0 L0` with `error(0.5) D0 L0 L1`). Such lines are outside that domain,
+and the default battery flags them: `probability_bounds` warns on a rate of
+`1` and `high_probability_mechanisms` fails rates above its threshold (0.3 by
+default). Its `high` finding judges events at their folded rate, but reports
+a line outside `[0, 1/2)` as written, together with every line above the
+threshold in an event holding such a line, so this guard does not depend on
+how such lines fold.
+In Python, `allow_erasure=True` or a `threshold` of `1/2` or more
+removes this guard.
+
+| Check | Level | Hypothesis (intent) or consumer (representation) |
+|---|---|---|
+| `detectability` | intent | no single fault flips an observable without flipping a detector, the detectors being the complete syndrome (claim complete_syndrome) |
+| `sensitivity` | semantic | — |
+| `observable_coverage` | intent | every declared observable is flipped by some fault |
+| `probability_bounds` | representation | every DEM consumer (Stim sampler, decoders): each line's rate is an independent Bernoulli probability in (0, 1) |
+| `duplicates` | representation | readers and tools that compare DEMs line by line, and decoders that merge lines per the declared dem_assembly |
+| `correctability` | semantic | — |
+| `null_mechanism` | representation | readers, and samplers or decoders that carry a line flipping nothing as dead weight |
+| `high_probability_mechanisms` | semantic | — |
+| `mechanism_arity` | representation | graphlike decoders (minimum-weight perfect matching, PyMatching): at most 2 detectors per ^ component |
+| `observable_independence` | semantic | — |
+| `detector_redundancy` | intent | the detector redundancy equals the declared expected_redundancy |
+| `mechanism_time_span` | semantic | — |
+| `connectivity` | intent | the fault graph is connected; decided at error only under single_decoding_graph=true |
+| `distance` | intent | the fault distance is at least the declared expected_distance (refutation only, never certified) |
+| `boundary_symmetry` | representation | matching decoders that build their graph from the ^ components |
 
 **Context.** Some checks need facts the DEM text cannot carry, such as which
 coordinate is time. Declare them with `--context KEY=VALUE` or in
@@ -67,12 +131,12 @@ PyMatching. BP-OSD is belief propagation with ordered-statistics decoding.
 | `DEM010` | [`observable_independence`](#observable_independence) | Observables that are linearly dependent over GF(2) | warning | yes |
 | `DEM011` | [`detector_redundancy`](#detector_redundancy) | Detector redundancy that differs from a declared expectation | warning | yes (skipped without context) |
 | `DEM012` | [`mechanism_time_span`](#mechanism_time_span) | A mechanism that spans more than one round | warning | yes (skipped without context) |
-| `DEM013` | [`connectivity`](#connectivity) | A decoding graph with more than one component | warning; error under `strict-dem` | yes |
+| `DEM013` | [`connectivity`](#connectivity) | A decoding graph with more than one component | warning; error with `single_decoding_graph=true` | yes |
 | `DEM014` | [`distance`](#distance) | A logical error lighter than a declared distance | error | no (opt-in) |
 | `DEM015` | [`boundary_symmetry`](#boundary_symmetry) | Per-observable distances that differ | warning | no (opt-in) |
 
-Profiles select checks for you. `boundary_symmetry` is in every profile;
-`mechanism_arity` is in `graphlike`; `distance` is in no profile. See the
+Profiles select checks for you. `boundary_symmetry` and `mechanism_arity` are
+in `graphlike`; `distance` is in no profile. See the
 [command-line interface (CLI) reference](cli.md) for the profile list.
 
 ## Report disclosures
@@ -108,6 +172,10 @@ Rule ID `DEM001`.
 - **Why it matters:** the decoder gets no syndrome for that fault, so it can
   never correct it. Each occurrence adds its probability directly to p_L.
 - **Severity:** `error`. Default battery.
+- **Assumes:** a failure means some single fault flips an observable and no
+  detector. That is a defect only if the circuit is meant to have fault
+  distance at least 2 and its detectors are the complete syndrome the decoder
+  gets (`complete_syndrome`).
 - **Fix:** give the fault a detector. Usually a `DETECTOR` is missing after the
   last syndrome round, or `OBSERVABLE_INCLUDE` points at the wrong measurement.
   The failing mechanisms are in `counter_example_data.mechanisms`.
@@ -149,6 +217,9 @@ Rule ID `DEM003`.
   observable, so its real logical errors are hidden and p_L looks better than
   it is.
 - **Severity:** `error`. Default battery.
+- **Assumes:** a failure means no fault flips that observable. That is a
+  defect only if every declared observable is meant to be a logical observable
+  that noise can flip.
 - **Fix:** check every `OBSERVABLE_INCLUDE` with the reported index. It may
   target the wrong qubit, the wrong basis, or the wrong index.
 - **Context:** declare `--context expected_observables=N` (or set
@@ -175,6 +246,12 @@ Rule ID `DEM004`.
   frame change, not noise, and is usually a placeholder.
 - **Severity:** `error`, or `warning` when the only finding is `p = 1`.
   Default battery.
+- **Assumes:** nothing about the circuit. Stim never writes a rate outside
+  (0, 1], so a failure means the DEM text did not come from a correct Stim
+  export or was edited afterwards. A rate of 0 changes nothing in the
+  distribution the DEM describes: it fails as a representation error, because
+  Stim never writes one, not
+  because the model's noise is wrong.
 - **Fix:** trace the mechanism back to the DEM generator and its noise
   parameters. Common causes are numerical underflow, probabilities added
   instead of XOR-combined, and placeholder values.
@@ -232,6 +309,15 @@ Rule ID `DEM006`.
   combinations and does not compute the code distance. A decomposed mechanism
   is compared by the union of its components, so its conflict does not by
   itself bound the distance, and a distance-2 code does not always fail here.
+  When a mechanism's components share a detector (Stim never writes that), the
+  union differs from what the mechanism flips, the XOR of its components; the
+  check then also compares those effective sets, so overlapping components
+  cannot hide a weight-2 undetectable logical.
+  It fires on some correct circuits whose fault distance is 2: every Stim
+  memory task at code distance 2, and Stim's `color_code:memory_xyz` at code
+  distance 3, whose gate noise gives 2-fault undetectable logicals (Stim's
+  own `search_for_undetectable_logical_errors` finds them). The warning is
+  true there; it describes the circuit, not a compilation defect.
 
 ### `null_mechanism`
 
@@ -251,12 +337,19 @@ Rule ID `DEM007`.
 
 ### `high_probability_mechanisms`
 
-Rule ID `DEM008`. Three findings:
+Rule ID `DEM008`. Three findings. `high` and `coin_flip` judge *events*: an
+event is a target set, and its rate is the XOR fold of the rates of every
+line that flips exactly those targets. One line at `0.4` and two lines that
+fold to `0.4` give the same verdict, cause, counter-example and message.
 
 - **Catches:**
-  - `high`: a mechanism probability above `threshold` (default `0.3`);
-  - `coin_flip`: a mechanism with probability within `tol` (default `1e-6`)
-    of 0.5, at least one detector and no observable;
+  - `high`: an event with rate above `threshold` (default `0.3`). A line
+    with a rate outside `[0, 1/2)` and above `threshold` is reported as
+    written, because there the fold no longer bounds its lines;
+  - `coin_flip`: an event with rate within `tol` (default `1e-6`) of 0.5, at
+    least one detector and no observable (a line within `tol` of 0.5 is
+    judged as written when a sibling on its target set has a negative or
+    NaN rate);
   - `load` (only with a declared `max_load`): a detector whose combined firing
     probability, the XOR fold of every mechanism touching it, exceeds
     `max_load`.
@@ -374,19 +467,29 @@ Rule ID `DEM013`.
   mechanisms that touch them) with more than one connected component.
 - **Why it matters:** a component without an observable can never help
   correct a logical error, and a split graph can drop d_eff to 1.
-- **Severity:** `warning`; `error` under the `strict-dem` profile (a
-  severity override) or with `single_decoding_graph=true`. Default battery.
+- **Severity:** `warning`; `error` with `single_decoding_graph=true`. Default
+  battery. No profile raises it: until 0.2.7 `strict-dem` did, which failed
+  correct Stim circuits whose final-layer detectors no fault can flip.
+- **Assumes:** a failure means the faults do not join every detector and
+  boundary into one graph. That is a defect only if the DEM is meant to be a
+  single decoding graph, which `single_decoding_graph=true` states.
 - **Fix:** look for a syndrome round, a patch or a detector block that no
-  mechanism links to the rest. If the DEM is deliberately several independent
+  mechanism links to the rest. A detector that no mechanism touches is its own
+  component (`sensitivity` reports it too); in a Stim memory circuit whose only
+  noise is before-round data depolarization, the final-layer detectors are
+  such detectors, and the split is expected. If the DEM is deliberately several independent
   graphs, accept the warning, `--ignore connectivity`, or use the
   `subsystem-code` profile, which disables the check.
 - **Context:** `single_decoding_graph=true` makes a failure an `error`,
-  with or without the `strict-dem` profile; `single_decoding_graph=false`
-  behaves as undeclared.
+  with or without a profile; `single_decoding_graph=false` behaves as
+  undeclared.
 - **Limits:** the `subsystem-code` profile disables it, because subsystem
   codes can have several components. On a vacuous DEM (no declared error
   mechanisms), the check returns `skipped` because there is no decoding graph
-  to connect.
+  to connect. Connected does not mean one code: every single-detector
+  mechanism that flips no observable joins one shared boundary node, as in a
+  matching decoder with one virtual boundary, so two unrelated codes in one
+  DEM usually pass as one connected graph.
 
 ### `boundary_symmetry`
 
@@ -397,14 +500,17 @@ Rule ID `DEM015`.
 - **Why it matters:** in a symmetric code, one observable with a shorter
   distance is the one that fails first, so the code wastes protection on the
   others.
-- **Severity:** `warning`. Opt-in: every profile lists it, or use
+- **Severity:** `warning`. Opt-in: the `graphlike` profile lists it, or use
   `--only boundary_symmetry`.
 - **Fix:** check the boundary of the logical with the shortest distance, and
   the observable's `OBSERVABLE_INCLUDE` targets.
 - **Context:** none. In Python, `max_imbalance=` sets the tolerance.
 - **Limits:** the distances are exact graphlike distances: mechanisms with at
   most two detectors, and each `^` component, are graph edges (equal to the
-  length of Stim's `shortest_graphlike_error`). A mechanism with more than two
+  length of Stim's `shortest_graphlike_error`). A `^` component with no
+  detectors beside one with detectors (`D0 D1 ^ L2`) is no edge, as in Stim
+  and PyMatching; the result says how many were left out
+  (`dropped_detector_free_components` in the data of a failure). A mechanism with more than two
   detectors and no decomposition makes the result `inconclusive`. Needs at
   least two observables; `skipped` otherwise. If any observable's distance
   cannot be determined, the result is `inconclusive`.
@@ -419,6 +525,9 @@ Rule ID `DEM014`.
 - **Why it matters:** a DEM whose distance is below the code's intended
   distance suppresses errors less than planned.
 - **Severity:** `error`. Opt-in: `--only distance`; no profile includes it.
+- **Assumes:** a failure means a combination of fewer faults than
+  `expected_distance` flips an observable and no detector. That is a defect
+  only if the circuit is meant to reach that distance.
 - **Fix:** read the witness in `counter_example_data.witness`. Its mechanisms
   usually point at a hook error or a missing detector.
 - **Context:** `--context expected_distance=N` declares the target.
@@ -455,10 +564,10 @@ check, which is the name shown in the report, with a deprecation note.
 
 `emlint check memory.stim --circuit` lints a Stim circuit. It runs the circuit
 checks, then the DEM battery on the DEM that Stim derives from the circuit.
-Circuit results use the same result format as the DEM checks but have no rule
-ID yet, and they can only be selected under `--circuit`. They are outside the
-stability promise: their names and messages may change between releases (see
-[Stability](stability.md)).
+Circuit results use the same result format as the DEM checks with rule IDs
+`CIRC001`–`CIRC011` (renumbering allowed until v0.3.0), and they can only be
+selected under `--circuit`. They are outside the stability promise: their names,
+rule IDs and messages may change between releases (see [Stability](stability.md)).
 
 A passing circuit check is a statement about the circuit's structure and
 annotations, or about the noise as written. It does not show that the
@@ -469,11 +578,11 @@ that a decoder succeeds.
 
 These three run on every `--circuit` input.
 
-| Check | Catches | Severity |
-|---|---|---|
-| `record_lookback` | A `rec[-k]` target (in a `DETECTOR`, `OBSERVABLE_INCLUDE` or feedback instruction) that reaches before the first measurement. | error |
-| `noiseless_detector_determinism` | A detector or observable whose parity is not deterministic in the noise-free circuit (Stim's exact flow analysis). | error |
-| `irreducible_hook_excess` | A bare (unflagged) check cycle of weight `w` ≥ 4 where the ancilla touches the same data qubit more than once, creating more than `w - 3` distinct hook supports of weight at least 2. | warning |
+| Rule ID | Check | Catches | Severity |
+|---|---|---|---|
+| `CIRC001` | `record_lookback` | A `rec[-k]` target (in a `DETECTOR`, `OBSERVABLE_INCLUDE` or feedback instruction) that reaches before the first measurement. | error |
+| `CIRC002` | `noiseless_detector_determinism` | A detector or observable whose parity is not deterministic in the noise-free circuit (Stim's exact flow analysis). | error |
+| `CIRC003` | `irreducible_hook_excess` | A bare (unflagged) check cycle of weight `w` ≥ 4 where the ancilla touches the same data qubit more than once, creating more than `w - 3` distinct hook supports of weight at least 2. | warning |
 
 - `record_lookback` is a bounds check. A target that resolves to a wrong but
   existing record passes. Stim already refuses to build a DEM from such a
@@ -494,20 +603,22 @@ Select an opt-in circuit check by name with `--circuit --only NAME`, or use a
 circuit-level profile (`surface-code-circuit`, `strict-dem-circuit`,
 `leakage`; see the [CLI reference](cli.md#profiles)).
 
-| Check | Catches | Severity | Needs |
-|---|---|---|---|
-| `measurement_coverage` | A measurement outcome that is deterministic without noise but that no `DETECTOR` or `OBSERVABLE_INCLUDE` reads. | warning | — |
-| `repeat_boundary_tick_consistency` | A `REPEAT` body that uses `TICK` but puts an operation on the same qubit on both sides of a seam, fusing two tick layers. | warning | a `REPEAT` block (count >= 2) whose body uses `TICK` |
-| `two_qubit_noise_operand_symmetry` | Single-qubit noise after a two-qubit gate on one operand only, with no two-qubit noise on the pair. | warning | noise after at least one entangling gate |
-| `noise_model_intent` | Noise channels that differ from a declared per-class noise profile. The classes are `2q`, `1q`, `meas`, `reset` and `idle`, assigned per qubit in each tick layer. | warning | `expected_noise` (Python only) |
-| `fault_propagation_weight` | A single fault that spreads beyond the declared data weight without flipping any detector. | warning | `gadget_contract` (Python only) and at least one noise fault |
-| `leakage_relaxation_coverage` | A qubit that may be leaked, with no relaxation (`RELAX` or reset) after its last leakage source although a later operation observes or spreads it. | warning | Deltakit-Stim circuit |
-| `unheralded_leakage` | A leakage source whose effect reaches a measurement with no detector-referenced herald, so the Deltakit-Stim DEM does not contain it. | warning | Deltakit-Stim circuit |
-| `logical_action` | A measurement-free Clifford circuit that maps a declared Pauli operator outside its declared output (up to stabilizers): the wrong logical gate. | error | `declared_action` (Python only) |
+| Rule ID | Check | Catches | Severity | Needs |
+|---|---|---|---|---|
+| `CIRC004` | `noise_model_intent` | Noise channels that differ from a declared per-class noise profile. The classes are `2q`, `1q`, `meas`, `reset` and `idle`, assigned per qubit in each tick layer. | warning | `expected_noise` (`--circuit-contracts` or Python) |
+| `CIRC005` | `measurement_coverage` | A measurement outcome that is deterministic without noise but that no `DETECTOR` or `OBSERVABLE_INCLUDE` reads. | warning | — |
+| `CIRC006` | `fault_propagation_weight` | A single fault that spreads beyond the declared data weight without flipping any detector. | warning | `gadget_contract` (`--circuit-contracts` or Python) and at least one noise fault |
+| `CIRC007` | `repeat_boundary_tick_consistency` | A `REPEAT` body that uses `TICK` but puts an operation on the same qubit on both sides of a seam, fusing two tick layers. | warning | a `REPEAT` block (count >= 2) whose body uses `TICK` |
+| `CIRC008` | `two_qubit_noise_operand_symmetry` | Single-qubit noise after a two-qubit gate on one operand only, with no two-qubit noise on the pair. | warning | noise after at least one entangling gate |
+| `CIRC009` | `leakage_relaxation_coverage` | A qubit that may be leaked, with no relaxation (`RELAX` or reset) after its last leakage source although a later operation observes or spreads it. | warning | Deltakit-Stim circuit |
+| `CIRC010` | `unheralded_leakage` | A leakage source whose effect reaches a measurement with no detector-referenced herald, so the Deltakit-Stim DEM does not contain it. | warning | Deltakit-Stim circuit |
+| `CIRC011` | `logical_action` | A measurement-free Clifford circuit that maps a declared Pauli operator outside its declared output (up to stabilizers): the wrong logical gate. | error | `declared_action` (`--circuit-contracts` or Python) |
 
-Without what the "Needs" column names, the check is `skipped`. The command
-line has no option that supplies `expected_noise`, `gadget_contract` or
-`declared_action`; call the function from Python:
+Without what the "Needs" column names, the check is `skipped`. On the
+command line, `--circuit-contracts FILE` supplies `expected_noise`,
+`gadget_contract` and `declared_action` (see the
+[CLI reference](cli.md#circuit-contracts)). In Python, pass them to the
+function:
 
 ```python
 import stim
@@ -538,8 +649,10 @@ result.
   before an operand's reset is not compared either (the reset discards it). A
   Pauli flip compares equal however it is written: `X_ERROR(p)`,
   `PAULI_CHANNEL_1` with one term, a single-support `PAULI_CHANNEL_2` term, or
-  a one-qubit `E`. A deliberately noisier control is
-  flagged.
+  a one-qubit `E`. When single-qubit noise consistently precedes every
+  operation (gates, resets and measurements) with no multi-qubit or trailing
+  noise, the check returns `inconclusive` instead of assessing operand
+  symmetry. A deliberately noisier control is flagged.
 - `leakage_relaxation_coverage` and `unheralded_leakage` read Deltakit-Stim
   circuits (`LEAKAGE`, `RELAX`, `HERALD_LEAKAGE_EVENT`) and need the optional
   `deltakit_stim` package; on a plain Stim circuit they are `skipped`.
@@ -565,6 +678,22 @@ To map DEM mechanisms back to circuit fault locations, use Stim's
 circuit produced that DEM (see the
 [CLI reference](cli.md#fault-localization-diagnostic-localize)).
 
+When running `emlint check circuit.stim --circuit --only distance --context
+expected_distance=D` (or calling `emlint.circuits.check_distance(circuit,
+expected_distance=D)` from Python), `distance` (`DEM014`) runs in circuit-input
+mode: every sub-target witness is confirmed against the circuit via Stim's
+`explain_detector_error_model_errors`, lists `circuit_witness_locations`, and
+names any ancilla hook culprits (`hooks`). Omitting `expected_distance` skips
+the check (it never returns a pass on a circuit input). Circuits above 1,000,000
+flattened instructions return `inconclusive` without flattening or lowering the
+DEM. The circuit is lowered to an undecomposed detector error model, so each
+mechanism is one fault class, and `time_budget_s` includes that lowering. A
+refutation is withheld as `inconclusive` under `approximate_disjoint_errors=True`,
+under `decompose_errors=True`, when any witness mechanism is not realised by one
+circuit fault location whose effect is that mechanism's symptom, or when two
+witness mechanisms map to mutually exclusive branches of the same noise
+instruction that cannot occur together in a single shot.
+
 ## Code checks
 
 `emlint check code.json --codes` checks a static stabilizer code: its
@@ -583,6 +712,10 @@ and are exact linear algebra over GF(2), with signs tracked.
 | `QEC004` | `logical_anticommutativity` | Logical operators that break the canonical relations: logical `X` and `Z` of the same qubit commute, of different qubits anticommute, or two logical `X` (or two `Z`) anticommute. Also a basis of the wrong size. | error |
 | `QEC005` | `logical_synthesis` | A logical outside the normalizer of the stabilizer group, inside the stabilizer group, or dependent on the others modulo the stabilizers. Also a basis of the wrong size. | error |
 
+- Subsystem codes (codes specified by gauge generators) are outside the
+  domain: the code layer takes stabilizer codes only. Gauge generators given
+  as `stabilizers` do not mutually commute, so `stabilizer_commutativity`
+  fails at `error` (for example on Bacon-Shor gauge generators).
 - When `stabilizer_commutativity` fails, `logical_dimension_corank`,
   `logical_anticommutativity` and `logical_synthesis` are `skipped`: with no
   valid stabilizer group there is no logical space to compare against.
@@ -631,8 +764,10 @@ works on the expanded model (`model.flattened()`).
 | `duplicates` | yes: repetition can create collisions | shared exact expansion | PROVEN from definitions |
 | `correctability` | yes: repetition can create conflicts | shared exact expansion | PROVEN from definitions |
 
-`high_probability_mechanisms` reads templates for `high` and `coin_flip` and
-expands only for `load`. The tests `tests/test_check_oracles.py` and
+`high_probability_mechanisms` folds lines into events with the shared
+cross-scope reduction for `high` and `coin_flip`, after a template-level bound
+that skips the reduction when no event can reach the threshold, and expands
+for `load`. The tests `tests/test_check_oracles.py` and
 `tests/test_repeat_optimization.py` compare each shortcut with the expanded
 model.
 
@@ -677,7 +812,10 @@ additive only, and a public contract test pins the keys (see
 | `distance` | always `witness`, `witness_indices`, `witness_revalidated`, `detector_xor`, `observable_xor`, `search`, `duplicate_signatures_present`, `duplicate_signature_count`; with a declared target `expected_distance`; graph method also `distance`, `exact`, `per_observable`, `observable`; with a witness from the bounded search `distance_upper_bound`; the `combinatorial` and `neighborhood` methods add their search record (`method`, `search_limit`, `smallest_witness_weight`, `evidence_label`, and the counters of that search) | `list[str]`, `list[int]`, `bool`, `list[int]`, `list[int]`, `dict[str, object]`, `bool`, `int`; `int`; `int`, `bool`, `dict[int, int \| None]`, `int`; `int`; `str`, `int`, `int \| None`, `str` |
 
 - `mechanisms` entries are rendered instructions of the form
-  `error(p) D<i>… L<j>…`. `coin_flip_mechanisms` and
+  `error(p) D<i>… L<j>…`. For `high_probability_mechanisms` each entry of
+  `mechanisms` and `coin_flip_mechanisms` is an event: its target set at the
+  folded rate, printed to 12 significant digits (`emlint check --localize`
+  resolves it to the lines that make it up). `coin_flip_mechanisms` and
   `deterministic_mechanisms` use the same form; a `null_mechanism` entry is
   the bare `error(p)`.
 - Each `correctability` entry in `conflicts` is an object with `syndrome`
@@ -696,9 +834,10 @@ additive only, and a public contract test pins the keys (see
 - **Rule IDs.** Every DEM check carries a stable `rule_id` (`DEM001` to
   `DEM015`, table above). It appears as `[DEM…]` in text output, as `rule_id`
   in JSON and as `ruleId` in SARIF, where `check_name` stays in
-  `properties`. Code checks carry `QEC001` to `QEC006` (see
-  [Code checks](#code-checks)). The prefix `CIRC` is reserved for circuit
-  checks, which have no rule ID yet.
+  `properties`. Circuit checks carry `CIRC001` to `CIRC011` in registry order
+  (see [Circuit checks](#circuit-checks); renumbering is allowed until v0.3.0,
+  after which IDs are never reused or renumbered and new checks append). Code
+  checks carry `QEC001` to `QEC006` (see [Code checks](#code-checks)).
 - **`cause` tags.** A failing DEM result's `counter_example_data` includes a
   stable `cause` string, so scripts never need to parse the message:
 

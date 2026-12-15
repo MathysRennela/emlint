@@ -29,7 +29,13 @@ from emlint.checks._common import (
     _det_label,
     _has_error_mechanisms,
 )
-from emlint.checks._repeat import _repeat_local_mechanisms
+from emlint.checks._repeat import (
+    _semantic_view,
+    _has_live_mechanisms,
+    _is_live,
+    _repeat_local_mechanisms,
+    _repeat_local_weighted,
+)
 from emlint.checks.decoder import _format_mech_components
 
 
@@ -455,7 +461,17 @@ def check_boundary_symmetry(
             counter_example_data={"num_observables": len(model.observables)},
         )
 
-    graph_mechs, non_graphlike = _graphlike_decoder_mechanisms(model)
+    graph_mechs, non_graphlike, non_graphlike_count, dropped_detector_free = (
+        _graphlike_decoder_mechanisms(model)
+    )
+    # Disclosed on every verdict: these components are not edges.
+    dropped_note = (
+        f" {dropped_detector_free} detector-free observable component(s) of "
+        "decomposed mechanisms are not graph edges, as for Stim's and "
+        "PyMatching's graphlike readers."
+        if dropped_detector_free
+        else ""
+    )
     if non_graphlike:
         shown = [_format_mech_components(m) for m in non_graphlike[:_MAX_SHOWN]]
         more = len(non_graphlike) - len(shown)
@@ -465,7 +481,7 @@ def check_boundary_symmetry(
             severity="warning",
             status="inconclusive",
             message=(
-                f"inconclusive: {len(non_graphlike)} mechanism(s) touch more than "
+                f"inconclusive: {non_graphlike_count} mechanism(s) touch more than "
                 "two detectors without a graphlike ^ decomposition, so exact "
                 "per-observable distances cannot be computed and balance cannot be "
                 "certified. Decompose the DEM (e.g. Stim's decompose_errors=True)."
@@ -474,7 +490,7 @@ def check_boundary_symmetry(
             + (f" (and {more} more)" if more > 0 else ""),
             counter_example_data={
                 "reason": "non_graphlike_mechanisms",
-                "non_graphlike_count": len(non_graphlike),
+                "non_graphlike_count": non_graphlike_count,
                 "non_graphlike": shown,
             },
         )
@@ -529,7 +545,8 @@ def check_boundary_symmetry(
             message=(
                 f"Observable distances are imbalanced ({dist_str}). "
                 f"Resources are wasted protecting the long direction while the short "
-                f"direction is exposed. Spread {imbalance} exceeds threshold {max_imbalance}."
+                f"direction is exposed. Spread {imbalance} exceeds threshold "
+                f"{max_imbalance}.{dropped_note}"
             ),
             counter_example=(
                 f"L{worst_high} distance {max_d} vs L{worst_low} distance {min_d}."
@@ -547,6 +564,7 @@ def check_boundary_symmetry(
                 "distances": {obs: d for obs, d in sorted(reachable.items())},
                 "imbalance": imbalance,
                 "max_imbalance": max_imbalance,
+                "dropped_detector_free_components": dropped_detector_free,
             },
         )
 
@@ -556,25 +574,41 @@ def check_boundary_symmetry(
         severity="warning",
         message=(
             f"Observable distances are balanced: {dist_str} "
-            "(exact graphlike distances)."
+            f"(exact graphlike distances).{dropped_note}"
         ),
     )
 
 
 def _graphlike_decoder_mechanisms(
     model: ErrorModel,
-) -> tuple[list[ErrorMechanism], list[ErrorMechanism]]:
+) -> tuple[list[ErrorMechanism], list[ErrorMechanism], int, int]:
     """Split the DEM into decoder-facing graph edges and non-graphlike mechanisms.
 
-    Returns ``(edges, non_graphlike)``. A mechanism with ``^`` decomposition
-    hints contributes each component as an edge; otherwise a mechanism with at
-    most two detectors is itself an edge. A mechanism (or component) with more
-    than two detectors goes to ``non_graphlike``. Repeats are expanded exactly
-    by ``_repeat_local_mechanisms``.
+    Returns ``(edges, non_graphlike, non_graphlike_instances,
+    dropped_detector_free)``; the counts are of flattened instances (a
+    collapsed zero-stride mechanism stands for one per iteration). A mechanism
+    with ``^`` decomposition hints contributes each component as an edge;
+    otherwise a mechanism with at most two detectors is itself an edge. A
+    mechanism (or component) with more than two detectors goes to
+    ``non_graphlike``. Repeats are expanded exactly by
+    ``_repeat_local_mechanisms``.
+
+    A detector-free component (``D0 D1 ^ L2``) of a mechanism that also has a
+    component with detectors is no edge: Stim's ``shortest_graphlike_error``
+    and PyMatching's ``from_detector_error_model`` both ignore it, so a
+    graphlike decoder never sees it. Counting it as an edge would read its
+    observables as flipped by zero detected faults (distance 0). Such
+    components are counted in ``dropped_detector_free``.
+    A mechanism whose components are all detector-free keeps them: the whole
+    fault flips its observables undetected, a real distance-0 logical.
     """
     edges: list[ErrorMechanism] = []
     non_graphlike: list[ErrorMechanism] = []
-    for mech in _repeat_local_mechanisms(model):
+    instances = 0
+    dropped = 0
+    for mech, weight in _repeat_local_weighted(model):
+        if not _is_live(mech):
+            continue  # a rate-0 line is no edge (an infinite matching weight)
         if mech.decomposition_hints:
             components = [
                 ErrorMechanism(mech.probability, cdets, cobs)
@@ -582,13 +616,21 @@ def _graphlike_decoder_mechanisms(
             ]
             if any(len(comp.detectors) > 2 for comp in components):
                 non_graphlike.append(mech)
-            else:
-                edges.extend(components)
+                instances += weight
+                continue
+            detected = [comp for comp in components if comp.detectors]
+            if detected:
+                dropped += weight * sum(
+                    1 for comp in components if not comp.detectors and comp.observables
+                )
+                components = detected
+            edges.extend(components)
         elif len(mech.detectors) > 2:
             non_graphlike.append(mech)
+            instances += weight
         else:
             edges.append(mech)
-    return edges, non_graphlike
+    return edges, non_graphlike, instances, dropped
 
 
 def check_connectivity(
@@ -632,6 +674,22 @@ def check_connectivity(
 
         Property: the detector-mechanism Tanner graph has exactly one connected component.
     """
+    model = _semantic_view(model)
+    if _has_error_mechanisms(model) and not _has_live_mechanisms(model):
+        # Every line has rate 0 or flips nothing: no noise, no decoding graph.
+        return PropertyResult(
+            name="connectivity",
+            passed=False,
+            severity="error" if single_decoding_graph else "warning",
+            status="skipped",
+            message=(
+                "skipped: every error mechanism has rate 0 or flips no target, "
+                "so the DEM describes no noise and has no decoding graph to "
+                "connect."
+            ),
+            counter_example="skipped: no error mechanism can fire",
+            counter_example_data={"reason": "no_live_mechanisms"},
+        )
     if not _has_error_mechanisms(model):
         # A noiseless (vacuous) DEM has no edges: every declared detector would
         # be its own component. The report discloses the model as vacuous;
@@ -649,8 +707,11 @@ def check_connectivity(
             counter_example="skipped: no error mechanisms declared; connectivity cannot be evaluated",
             counter_example_data={"reason": "no_error_mechanisms"},
         )
-    flat = list(_repeat_local_mechanisms(model))
-    declared_detectors = _declared_detector_ids(model, flat)
+    every = list(_repeat_local_mechanisms(model))
+    declared_detectors = _declared_detector_ids(model, every)
+    # A rate-0 line never fires, so it is no edge; a detector only it touches
+    # can never fire either.
+    flat = [mech for mech in every if _is_live(mech)]
     if model.observables:
         boundary_nodes = {obs: f"boundary_L{obs}" for obs in model.observables}
     else:
@@ -747,6 +808,27 @@ def check_connectivity(
                 counter_example_data={"reason": "decomposed_model"},
             )
         severity = "error" if single_decoding_graph else "warning"
+        # Name the cause when some components are only detectors that no
+        # mechanism touches: the graph is split because those detectors can
+        # never fire, not because an edge between live regions is missing.
+        untouched_note = ""
+        if isolated_detectors:
+            shown = " ".join(
+                _det_label(d, model.detector_coords)
+                for d in isolated_detectors[:_MAX_SHOWN]
+            )
+            more = (
+                f" (and {len(isolated_detectors) - _MAX_SHOWN} more)"
+                if len(isolated_detectors) > _MAX_SHOWN
+                else ""
+            )
+            untouched_note = (
+                f" {len(isolated_detectors)} of the components are declared "
+                f"detectors that no mechanism touches ({shown}{more}); they can "
+                "never fire, so the noise model reaches none of them. This is "
+                "expected when, for example, no noise acts between the last "
+                "round and the final data measurement."
+            )
         return PropertyResult(
             name="connectivity",
             passed=False,
@@ -755,7 +837,7 @@ def check_connectivity(
                 f"Decoding graph has {total_components} connected components with "
                 "no edge between them. A matching decoder treats each component as "
                 "a separate code, so an error chain that spans components cannot be "
-                "corrected."
+                "corrected." + untouched_note
             ),
             counter_example=parts,
             hint=(
@@ -766,6 +848,7 @@ def check_connectivity(
             counter_example_data={
                 "cause": "disconnected_decoding_graph",
                 "components": det_components,
+                "untouched_detectors": isolated_detectors,
             },
         )
 

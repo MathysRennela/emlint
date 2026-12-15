@@ -30,9 +30,17 @@ from emlint.checks._common import (
     _require_max_shown,
 )
 from emlint.checks._repeat import (
+    RepeatLocation,
+    _format_repeat_tag,
+    _has_live_mechanisms,
+    _has_repeat_blocks,
+    _is_live,
     _iter_repeat_templates,
     _iter_scope_mechanisms,
+    _semantic_view,
+    _template_location,
     _template_multiplicity,
+    build_repeat_index,
 )
 
 
@@ -67,11 +75,16 @@ def check_detectability(
         undetectable regardless of origin. Not meaningful on an intermediate
         construction state before syndrome detectors are attached.
     """
+    has_repeats = _has_repeat_blocks(model)
+    orig_model = model
+    model = _semantic_view(model)
     _require_max_shown(max_shown)
     violating_templates = [
         template
         for template in _iter_repeat_templates(model)
         if not template.mechanism.detectors and template.mechanism.observables
+        # a rate-0 line never fires
+        and _is_live(template.mechanism)
     ]
 
     if violating_templates:
@@ -82,15 +95,34 @@ def check_detectability(
         total_instances = sum(
             _template_multiplicity(template) for template in violating_templates
         )
+        repeat_locs: list[RepeatLocation] | None = None
+        if has_repeats:
+            if model is not orig_model:
+                repeat_index = build_repeat_index(orig_model)
+                repeat_locs = [
+                    repeat_index.locate(t.first_flat_index) for t in violating_templates
+                ]
+            else:
+                repeat_locs = [_template_location(t) for t in violating_templates]
         lines = []
-        for mech in violations[:max_shown]:
+        for idx, mech in enumerate(violations[:max_shown]):
             obs_str = ", ".join(f"L{o}" for o in sorted(mech.observables))
+            tag = (
+                _format_repeat_tag(repeat_locs[idx]) if repeat_locs is not None else ""
+            )
             lines.append(
-                f"error({mech.probability}) flips {obs_str} but triggers 0 detectors"
+                f"error({mech.probability}) flips {obs_str} but triggers 0 detectors{tag}"
             )
         counter = "; ".join(lines)
         if len(violations) > max_shown:
             counter += f" (and {len(violations) - max_shown} more)"
+        data: dict[str, object] = {
+            "cause": "undetectable_observable_flip",
+            "mechanisms": [_format_mech(m) for m in violations],
+            "instance_count": total_instances,
+        }
+        if repeat_locs is not None:
+            data["repeat_locations"] = [loc.to_dict() for loc in repeat_locs]
 
         return PropertyResult(
             name="detectability",
@@ -101,11 +133,7 @@ def check_detectability(
                 f"across {len(violations)} distinct location(s) that flip observable(s)."
             ),
             counter_example=counter,
-            counter_example_data={
-                "cause": "undetectable_observable_flip",
-                "mechanisms": [_format_mech(m) for m in violations],
-                "instance_count": total_instances,
-            },
+            counter_example_data=data,
             hint=(
                 "Hypothesis: an observable flip with no detector syndrome often "
                 "comes from a fault path after the last stabilizer-measurement "
@@ -141,8 +169,8 @@ def check_sensitivity(model: ErrorModel, max_shown: int = _MAX_SHOWN) -> Propert
         touched depends on the absolute IDs each repeat iteration produces. The check
         summarizes each template's detector IDs across iterations as an exact arithmetic
         progression (start, stride, count) and tests every declared detector for
-        membership; nested repeats expand their outer iterations
-        (``_iter_scope_mechanisms``) so each progression has one axis. Membership is
+        membership; nested repeats keep their outermost axis and expand the
+        inner ones (``_iter_scope_mechanisms``), so each progression has one axis. Membership is
         exact, so the verdict equals the flattened one.
 
         Property: ∀d ∈ D, ∃m ∈ mechanisms, d ∈ det(m)
@@ -167,8 +195,25 @@ def check_sensitivity(model: ErrorModel, max_shown: int = _MAX_SHOWN) -> Propert
         or partial sub-circuit slices whose declared detectors are only
         triggered in a later composition step.
     """
+    model = _semantic_view(model)
     _require_max_shown(max_shown)
-    if not _has_error_mechanisms(model):
+    if not _has_error_mechanisms(model) or not _has_live_mechanisms(model):
+        if _has_error_mechanisms(model):
+            # Every line has rate 0 or flips nothing: the DEM describes no
+            # noise, so it is as vacuous as one with no lines.
+            return PropertyResult(
+                name="sensitivity",
+                passed=False,
+                severity="warning",
+                status="skipped",
+                message=(
+                    "skipped: every error mechanism has rate 0 or flips no "
+                    "target, so the DEM describes no noise and no detector can "
+                    "be judged."
+                ),
+                counter_example="skipped: no error mechanism can fire",
+                counter_example_data={"reason": "no_live_mechanisms"},
+            )
         return PropertyResult(
             name="sensitivity",
             passed=False,
@@ -194,6 +239,8 @@ def check_sensitivity(model: ErrorModel, max_shown: int = _MAX_SHOWN) -> Propert
         # membership proof is implemented.
         scopes = _iter_scope_mechanisms(model)
         for scope in scopes:
+            if not _is_live(scope.mechanism):
+                continue
             for detector in scope.mechanism.detectors:
                 start = detector + scope.absolute_start
                 if scope.count == 1 or scope.detector_stride == 0:
@@ -206,6 +253,8 @@ def check_sensitivity(model: ErrorModel, max_shown: int = _MAX_SHOWN) -> Propert
                 intervals.setdefault((stride, residue), []).append((lo, hi))
     else:
         for template in templates:
+            if not _is_live(template.mechanism):
+                continue
             for detector in template.mechanism.detectors:
                 start = detector + template.absolute_start
                 if not template.repeat_axes:
@@ -346,8 +395,25 @@ def check_observable_coverage(
         highest-index observable was dropped completely without
         ``expected_observables`` declared.
     """
+    model = _semantic_view(model)
     _require_max_shown(max_shown)
-    if not _has_error_mechanisms(model):
+    if not _has_error_mechanisms(model) or not _has_live_mechanisms(model):
+        if _has_error_mechanisms(model):
+            # Every line has rate 0 or flips nothing: the DEM describes no
+            # noise, so it is as vacuous as one with no lines.
+            return PropertyResult(
+                name="observable_coverage",
+                passed=False,
+                severity="warning",
+                status="skipped",
+                message=(
+                    "skipped: every error mechanism has rate 0 or flips no "
+                    "target, so the DEM describes no noise and no observable can "
+                    "be judged."
+                ),
+                counter_example="skipped: no error mechanism can fire",
+                counter_example_data={"reason": "no_live_mechanisms"},
+            )
         return PropertyResult(
             name="observable_coverage",
             passed=False,
@@ -362,9 +428,11 @@ def check_observable_coverage(
             counter_example_data={"reason": "no_error_mechanisms"},
         )
 
+    # A rate-0 line never flips its observable.
     covered = {
         observable
         for template in _iter_repeat_templates(model)
+        if _is_live(template.mechanism)
         for observable in template.mechanism.observables
     }
 
@@ -502,13 +570,20 @@ def check_null_mechanism(
         total_instances = sum(
             _template_multiplicity(template) for template in violating_templates
         )
+        repeat_locs = (
+            [_template_location(t) for t in violating_templates]
+            if _has_repeat_blocks(model)
+            else None
+        )
         lines = []
-        for mech in violations[:max_shown]:
+        for idx, mech in enumerate(violations[:max_shown]):
             line = _format_mech(mech)
             if mech.repeated_targets:
                 line += " — folded from repeated targets: " + " ".join(
                     mech.repeated_targets
                 )
+            if repeat_locs is not None:
+                line += _format_repeat_tag(repeat_locs[idx])
             lines.append(line)
         counter = "; ".join(lines)
         if len(violations) > max_shown:
@@ -520,6 +595,14 @@ def check_null_mechanism(
             if folded_locations
             else ""
         )
+        null_data: dict[str, object] = {
+            "cause": "empty_mechanism",
+            "mechanisms": [_format_mech(mech) for mech in violations],
+            "repeated_targets": [list(mech.repeated_targets) for mech in violations],
+            "instance_count": total_instances,
+        }
+        if repeat_locs is not None:
+            null_data["repeat_locations"] = [loc.to_dict() for loc in repeat_locs]
         return PropertyResult(
             name="null_mechanism",
             passed=False,
@@ -532,14 +615,7 @@ def check_null_mechanism(
                 "decoder can observe them."
             ),
             counter_example=counter,
-            counter_example_data={
-                "cause": "empty_mechanism",
-                "mechanisms": [_format_mech(mech) for mech in violations],
-                "repeated_targets": [
-                    list(mech.repeated_targets) for mech in violations
-                ],
-                "instance_count": total_instances,
-            },
+            counter_example_data=null_data,
         )
 
     return PropertyResult(

@@ -139,23 +139,25 @@ def from_circuit(circuit: Any, **dem_options):
         circuit = _parse_text(circuit)
     if not isinstance(circuit, stim.Circuit) and not _is_deltakit_circuit(circuit):
         raise TypeError("expected a stim.Circuit")
-    try:
-        dem = circuit.detector_error_model(**dem_options)
-        if not isinstance(dem, stim.DetectorErrorModel):
-            dem = stim.DetectorErrorModel(str(dem))
-        model = from_stim_dem(dem)
-    except ValueError as exc:
-        return CircuitContext(
-            circuit=circuit,
-            dem=None,
-            model=None,
-            dem_options=dem_options,
-            dem_error=str(exc),
-        )
+
+    opts = dict(dem_options)
+    # Lowering is deferred, but invalid options must fail here, at the call:
+    # an empty circuit of the same type lowers instantly and rejects unknown
+    # option names or bad types.
+    type(circuit)().detector_error_model(**opts)
+
+    def _load_dem():
+        try:
+            dem = circuit.detector_error_model(**opts)
+            if not isinstance(dem, stim.DetectorErrorModel):
+                dem = stim.DetectorErrorModel(str(dem))
+            model = from_stim_dem(dem)
+            return dem, model, None
+        except ValueError as exc:
+            return None, None, str(exc)
+
     return CircuitContext(
         circuit=circuit,
-        dem=dem,
-        model=model,
-        dem_options=dem_options,
-        dem_error=None,
+        dem_options=opts,
+        _dem_loader=_load_dem,
     )

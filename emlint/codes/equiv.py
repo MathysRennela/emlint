@@ -6,9 +6,9 @@ objects, where the single-code checks of ``checks`` take one.
 
 from __future__ import annotations
 
-from emlint.report import PropertyResult
+from emlint.report import PropertyResult, require_rule_id
 
-from .checks import CODE_RULE_IDS, _skip, check_stabilizer_commutativity
+from .checks import _skip, check_stabilizer_commutativity
 from .model import (
     _MAX_SHOWN,
     CodeModel,
@@ -46,11 +46,10 @@ def check_stabilizer_equality(a: CodeModel, b: CodeModel) -> PropertyResult:
     that a construction or compiler preserved the group.
     """
     name = "stabilizer_equality"
-    rule_id = CODE_RULE_IDS[name]
+    rule_id = require_rule_id(name)
     if a.n != b.n:
         return PropertyResult(
             name=name,
-            rule_id=rule_id,
             passed=False,
             severity="warning",
             message=f"Different qubit counts: n = {a.n} vs n = {b.n}",
@@ -83,8 +82,8 @@ def check_stabilizer_equality(a: CodeModel, b: CodeModel) -> PropertyResult:
                 f"skipped: input {label} generates -I ({why}); a group containing "
                 "-I is not a stabilizer group, so group equality is not defined",
             )
-    an = _analyse(a.stabilizers, n)
-    bn = _analyse(b.stabilizers, n)
+    an = a._stabilizer_analysis()
+    bn = b._stabilizer_analysis()
     not_in_a = [j for j, v in enumerate(bn.vecs) if an.echelon.reduce(v)[0] != 0]
     not_in_b = [i for i, v in enumerate(an.vecs) if bn.echelon.reduce(v)[0] != 0]
     if not_in_a or not_in_b:
@@ -97,7 +96,6 @@ def check_stabilizer_equality(a: CodeModel, b: CodeModel) -> PropertyResult:
         ]
         return PropertyResult(
             name=name,
-            rule_id=rule_id,
             passed=False,
             severity="warning",
             message=(
@@ -144,7 +142,6 @@ def check_stabilizer_equality(a: CodeModel, b: CodeModel) -> PropertyResult:
         ]
         return PropertyResult(
             name=name,
-            rule_id=rule_id,
             passed=False,
             severity="warning",
             message=(
@@ -162,7 +159,6 @@ def check_stabilizer_equality(a: CodeModel, b: CodeModel) -> PropertyResult:
         )
     return PropertyResult(
         name=name,
-        rule_id=rule_id,
         passed=True,
         severity="warning",
         message=(

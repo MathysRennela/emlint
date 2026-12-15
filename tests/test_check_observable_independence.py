@@ -24,8 +24,8 @@ from emlint.checks import (
 from emlint.model import ErrorModel
 from helpers import _mech, _model, assert_failed
 
-# The tqec#441 pattern: every mechanism that flips L0 also flips L1.
-_TQEC_441 = "error(0.1) D0 L0 L1\nerror(0.1) D0 D1\nerror(0.1) D1 L0 L1\n"
+# A duplicated observable: every mechanism that flips L0 also flips L1.
+_DUPLICATED_OBSERVABLE = "error(0.1) D0 L0 L1\nerror(0.1) D0 D1\nerror(0.1) D1 L0 L1\n"
 
 # ---------------------------------------------------------------------------
 # Passing cases
@@ -74,7 +74,8 @@ def test_context_routes_expected_redundancy():
 
 def test_alias_runs_observable_independence_with_a_note():
     report = emlint.check(
-        _TQEC_441, checks={"linear_independence": check_linear_independence}
+        _DUPLICATED_OBSERVABLE,
+        checks={"linear_independence": check_linear_independence},
     )
     (result,) = report.results
     assert result.name == "observable_independence"
@@ -87,8 +88,8 @@ def test_alias_runs_observable_independence_with_a_note():
 # ---------------------------------------------------------------------------
 
 
-def test_tqec_441_duplicate_observable_fails():
-    report = emlint.check(_TQEC_441)
+def test_duplicated_observable_fails():
+    report = emlint.check(_DUPLICATED_OBSERVABLE)
     result = next(r for r in report.results if r.name == "observable_independence")
     r = assert_failed(result)
     assert r.name == "observable_independence"

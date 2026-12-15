@@ -340,7 +340,7 @@ def test_verify_witness_cli_stim_suffix_is_case_insensitive(tmp_path: Path) -> N
 
 def test_distance_revalidation_agrees_with_verify_witness() -> None:
     """``check_distance`` re-validates through the same rules as the public
-    verifier (one implementation, maintainer decision 2026-12-05), so the two
+    verifier (one implementation), so the two
     give the same answer on every index set, valid or not."""
     import itertools
 

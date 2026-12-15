@@ -32,11 +32,17 @@ def _hub(n: int = 30, p: float = 0.03) -> ErrorModel:
 
 
 def _overloaded_plus(bad: float) -> ErrorModel:
-    """Detector D1 overloaded (30 x p = 0.03, folded load 0.42) plus one
-    mechanism with an out-of-range probability on D0."""
-    mechs = [ErrorMechanism(0.03, frozenset({1}), frozenset()) for _ in range(30)]
+    """Detector D1 overloaded (30 distinct mechanisms at p = 0.03 touch it,
+    folded load 0.42) plus one mechanism with an out-of-range probability on D0.
+    The mechanisms have distinct target sets: 30 identical lines would be one
+    event at rate 0.42, which the high finding judges on its own."""
+    mechs = [
+        ErrorMechanism(0.03, frozenset({1, 2 + k}), frozenset()) for k in range(30)
+    ]
     mechs.append(ErrorMechanism(bad, frozenset({0}), frozenset()))
-    return ErrorModel(detectors={0, 1}, observables=set(), error_mechanisms=mechs)
+    return ErrorModel(
+        detectors=set(range(32)), observables=set(), error_mechanisms=mechs
+    )
 
 
 def _assert_pass(result) -> None:
@@ -72,7 +78,9 @@ def test_valid_never_fail(p):
 def test_allow_erasure_passes_high_probability_mechanism():
     # With the flag set the effective threshold becomes 1.0, so a heralded
     # erasure-class mechanism (p in (0, 1]) no longer trips the check.
-    result = check_high_probability_mechanisms(_model(_mech(0.99)), allow_erasure=True)
+    result = check_high_probability_mechanisms(
+        _model(_mech(0.99, detectors=frozenset({0}))), allow_erasure=True
+    )
     _assert_pass(result)
     assert "≤ 1.0" in result.message
 
@@ -88,10 +96,14 @@ def test_load_finding_needs_a_declared_max_load() -> None:
 
 def test_findings_list_load_only_under_a_declared_max_load() -> None:
     """Without max_load the load finding does not run and is not listed."""
-    r = assert_failed(check_high_probability_mechanisms(_model(_mech(0.4))))
+    r = assert_failed(
+        check_high_probability_mechanisms(_model(_mech(0.4, detectors=frozenset({0}))))
+    )
     assert r.counter_example_data["findings"] == ["high", "coin_flip"]
     r = assert_failed(
-        check_high_probability_mechanisms(_model(_mech(0.4)), max_load=0.9)
+        check_high_probability_mechanisms(
+            _model(_mech(0.4, detectors=frozenset({0}))), max_load=0.9
+        )
     )
     assert r.counter_example_data["findings"] == ["high", "coin_flip", "load"]
 
@@ -120,7 +132,8 @@ def test_gauge_detectors_alias_runs_the_coin_flip_finding_only():
 def test_ignoring_gauge_alias_keeps_high_and_leaves_load_off() -> None:
     """Ignoring a sibling alias never turns the opt-in load finding on."""
     report = emlint.check(
-        "\n".join(["error(0.03) D0"] * 30) + "\nerror(0.01) D0 L0",
+        "\n".join(f"error(0.03) D0 D{k + 1}" for k in range(30))
+        + "\nerror(0.01) D0 L0",
         disabled_checks=["gauge_detectors"],
     )
     result = next(r for r in report.results if r.name == "high_probability_mechanisms")
@@ -150,13 +163,36 @@ def test_coin_flip_on_a_large_repeat_stays_template_local(monkeypatch) -> None:
         check_high_probability_mechanisms(model, max_load=0.3)
 
 
+def test_combined_rate_skips_the_reduction_when_no_group_can_fail(monkeypatch) -> None:
+    """On a memory DEM no group of lines can fold above the threshold, so the
+    combined-rate pass decides it from the templates and never builds the
+    cross-scope reduction (which reads every flattened mechanism)."""
+    from emlint.checks import probabilities
+
+    circuit = stim.Circuit.generated(
+        "surface_code:rotated_memory_z",
+        distance=5,
+        rounds=50,
+        after_clifford_depolarization=0.001,
+    )
+    model = from_stim_dem(circuit.detector_error_model(decompose_errors=True))
+
+    def no_reduction(_model):
+        raise AssertionError("cross-scope reduction built")
+
+    monkeypatch.setattr(probabilities, "_cross_scope_reduction", no_reduction)
+    _assert_pass(check_high_probability_mechanisms(model))
+
+
 # ---------------------------------------------------------------------------
 # Failing cases
 # ---------------------------------------------------------------------------
 
 
 def test_above_threshold_fails():
-    result = assert_failed(check_high_probability_mechanisms(_model(_mech(0.4))))
+    result = assert_failed(
+        check_high_probability_mechanisms(_model(_mech(0.4, detectors=frozenset({0}))))
+    )
     assert result.name == "high_probability_mechanisms"
     assert result.severity == "warning"
     assert "error(0.4)" in result.counter_example
@@ -170,9 +206,30 @@ def test_counter_example_names_mechanism():
     assert "D2" in result.counter_example
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        # zero stride: three lines on D0, one per iteration plus one outside
+        "error(0.2) D0\nrepeat 2 {\n error(0.2) D0\n}",
+        # nonzero stride: iteration 1 of the body meets the prefix line on D1
+        "error(0.2) D1\nrepeat 3 {\n error(0.2) D0\n shift_detectors 1\n}",
+        # no detector: every iteration flips the same observable
+        "repeat 3 {\n error(0.15) L0\n}",
+    ],
+)
+def test_split_rate_still_fails_past_the_skip_test(text: str) -> None:
+    """Each line stays at or below 0.3, their fold does not; the skip test
+    must let the full reduction run. A split event is reported like a single
+    line: by its target set and folded rate."""
+    result = assert_failed(check_high_probability_mechanisms(_dem(text)))
+    assert result.counter_example_data["cause"] == "high_probability_mechanism"
+
+
 def test_custom_threshold():
     result = assert_failed(
-        check_high_probability_mechanisms(_model(_mech(0.25)), threshold=0.2)
+        check_high_probability_mechanisms(
+            _model(_mech(0.25, detectors=frozenset({0}))), threshold=0.2
+        )
     )
     assert result.severity == "warning"
     assert "error(0.25)" in result.counter_example
@@ -180,7 +237,9 @@ def test_custom_threshold():
 
 def test_allow_erasure_false_still_flags_high_probability_mechanism():
     result = assert_failed(
-        check_high_probability_mechanisms(_model(_mech(0.99)), allow_erasure=False)
+        check_high_probability_mechanisms(
+            _model(_mech(0.99, detectors=frozenset({0}))), allow_erasure=False
+        )
     )
     assert result.severity == "warning"
     assert "error(0.99)" in result.counter_example
@@ -228,7 +287,7 @@ def test_coin_flip_inside_a_repeat_reports_instances() -> None:
     assert r.severity == "warning"
     assert r.counter_example_data["coin_flip_mechanisms"] == ["error(0.5) D0"]
     assert r.counter_example_data["coin_flip_instance_count"] == 1000
-    assert "Found 1000 mechanism instance(s)" in r.message
+    assert "Found 1000 event(s)" in r.message
 
 
 def test_ignored_alias_keeps_the_high_finding():
@@ -280,6 +339,37 @@ def test_undefined_load_is_disclosed_next_to_another_finding() -> None:
     assert "error(1.5) D0" in r.counter_example
     assert r.counter_example_data["load_unevaluated"] == "error(1.5) D0"
     assert "load was not evaluated" in r.message
+
+
+_SIX = frozenset(range(6))
+_TWO = frozenset([0, 1])
+
+
+@pytest.mark.parametrize("bad", [-0.5, -0.1, float("nan")])
+def test_high_line_is_judged_as_written_next_to_an_undefined_sibling(bad) -> None:
+    """A line above the threshold that shares its target set with a negative
+    or NaN line used to be hidden: the event was skipped and the result was
+    inconclusive. The fold does not judge such an event, so its lines are
+    judged as written and the high line fails (regression for the Hypothesis
+    case found by test_load_finding_matches_an_independent_fold)."""
+    model = _model(_mech(0.375, _SIX, _TWO), _mech(bad, _SIX, _TWO))
+    for max_load in (None, 0.0, 1.0):
+        r = assert_failed(check_high_probability_mechanisms(model, max_load=max_load))
+        assert r.status == "verdict"
+        assert "error(0.375) D0 D1 D2 D3 D4 D5 L0 L1" in r.counter_example
+        assert "were not judged" in r.message
+
+
+def test_low_line_next_to_an_undefined_sibling_stays_inconclusive() -> None:
+    model = _model(_mech(0.2, _SIX, _TWO), _mech(-0.5, _SIX, _TWO))
+    r = check_high_probability_mechanisms(model)
+    assert not r.passed and r.status == "inconclusive"
+
+
+def test_lines_judged_as_written_on_one_target_set_count_once() -> None:
+    model = _model(_mech(0.375, _SIX, _TWO), _mech(0.9, _SIX, _TWO))
+    r = assert_failed(check_high_probability_mechanisms(model))
+    assert "across 1 distinct target set(s)" in r.message
 
 
 def test_aggregate_noise_load_alias_runs_the_load_finding_at_half() -> None:
@@ -371,6 +461,53 @@ def test_load_at_half_never_adds_a_verdict(probs) -> None:
     assert plain.passed == with_load.passed
 
 
+_LINE = st.builds(
+    lambda p, dets, obs: (
+        f"error({p!r}) "
+        + " ".join([f"D{d}" for d in sorted(dets)] + [f"L{o}" for o in sorted(obs)])
+    ),
+    st.sampled_from([0.0, 0.05, 0.1, 0.15, 0.2, 0.29, 0.31, 1.0]),
+    st.frozensets(st.integers(0, 6), max_size=3),
+    st.frozensets(st.integers(0, 1), max_size=1),
+).filter(lambda line: line.split(" ", 1)[1].strip() != "")
+
+
+@settings(deadline=None, max_examples=200)
+@given(
+    prefix=st.lists(_LINE, max_size=3),
+    body=st.lists(_LINE, min_size=1, max_size=3),
+    suffix=st.lists(_LINE, max_size=3),
+    count=st.integers(1, 6),
+    stride=st.integers(0, 3),
+    threshold=st.sampled_from([0.18, 0.25, 0.3]),
+)
+def test_skip_test_never_changes_the_result(
+    prefix, body, suffix, count, stride, threshold
+) -> None:
+    """The skip test returns True only when the full reduction reports no
+    combined group: the result is the same with the skip disabled."""
+    from unittest import mock
+
+    from emlint.checks import probabilities
+
+    shift = f"\n shift_detectors {stride}" if stride else ""
+    text = "\n".join(
+        [*prefix, f"repeat {count} {{", *(" " + b for b in body), shift, "}", *suffix]
+    )
+    model = _dem(text)
+    fast = check_high_probability_mechanisms(model, threshold=threshold)
+    with mock.patch.object(
+        probabilities, "_combined_rate_cannot_exceed", lambda *_: False
+    ):
+        full = check_high_probability_mechanisms(_dem(text), threshold=threshold)
+    assert (fast.passed, fast.status, fast.message) == (
+        full.passed,
+        full.status,
+        full.message,
+    )
+    assert fast.counter_example_data == full.counter_example_data
+
+
 @settings(deadline=None)
 @given(
     count=st.integers(1, 50),
@@ -407,7 +544,7 @@ def test_repeat_coin_flip_and_cross_scope_load():
 
 @pytest.mark.parametrize("bad", [-0.1, float("nan")])
 def test_negative_or_nan_probability_without_max_load_is_inconclusive(bad) -> None:
-    """Issue #310: ``nan > 0.3`` and ``-0.1 > 0.3`` are False, so without
+    """``nan > 0.3`` and ``-0.1 > 0.3`` are False, so without
     ``max_load`` the check used to claim every probability was <= 0.3."""
     model = ErrorModel(
         detectors={0, 1},
@@ -440,6 +577,36 @@ def test_negative_probability_is_disclosed_next_to_a_high_finding() -> None:
         "error(-0.1) D0"
     ]
     assert "error(-0.1) D0" in r.message
+
+
+_SHARED = frozenset({0, 1})
+
+
+def test_invalid_line_does_not_hide_a_coin_flip_on_its_target_set() -> None:
+    """Folding 1/2 with any rate in [0, 1] gives 1/2."""
+    model = _model(_mech(0.5, _SHARED), _mech(float("nan"), _SHARED))
+    r = assert_failed(check_high_probability_mechanisms(model))
+    assert r.status == "verdict"
+    assert r.counter_example_data["coin_flip_mechanisms"] == ["error(0.5) D0 D1"]
+    # The coin-flip finding alone used to return inconclusive here.
+    coin_only = assert_failed(check_gauge_detectors(model))
+    assert coin_only.status == "verdict"
+
+
+@settings(deadline=None)
+@given(
+    p=st.floats(min_value=0.3, max_value=0.5, exclude_min=True, exclude_max=True),
+    bad=st.one_of(
+        st.just(float("nan")),
+        st.floats(max_value=0.0, exclude_max=True, allow_infinity=False),
+    ),
+    dets=st.frozensets(st.integers(0, 6), min_size=1),
+    obs=st.frozensets(st.integers(0, 3)),
+)
+def test_invalid_line_never_hides_a_high_line(p, bad, dets, obs) -> None:
+    model = _model(_mech(p, dets, obs), _mech(bad, dets, obs))
+    r = check_high_probability_mechanisms(model)
+    assert r.status == "verdict" and not r.passed
 
 
 def test_full_battery_cascade_still_replaces_the_result() -> None:

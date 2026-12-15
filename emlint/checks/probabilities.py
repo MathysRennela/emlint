@@ -28,7 +28,22 @@ from emlint.checks._common import (
     _require_max_shown,
     _xor_fold,
 )
-from emlint.checks._repeat import _iter_repeat_templates, _template_multiplicity
+from emlint.checks._repeat import (
+    RepeatLocation,
+    _consumer_signature,
+    _cross_scope_reduction,
+    _effective_signature_states,
+    _format_repeat_tag,
+    _has_overlapping_components,
+    _has_repeat_blocks,
+    _is_live,
+    _iter_repeat_templates,
+    _locate_signature_locations,
+    _semantic_view,
+    _template_location,
+    _template_multiplicity,
+    build_repeat_index,
+)
 
 
 def _prob_label(p: float) -> tuple[str, str]:
@@ -102,11 +117,25 @@ def check_probability_bounds(
     deterministic_instances = sum(
         _template_multiplicity(t) for t in deterministic_templates
     )
+    has_repeats = _has_repeat_blocks(model)
+    det_locs = (
+        [_template_location(t) for t in deterministic_templates]
+        if has_repeats and deterministic_templates
+        else None
+    )
+    det_loc_dicts = (
+        [loc.to_dict() for loc in det_locs] if det_locs is not None else None
+    )
     deterministic_data: dict[str, object] = (
         {
             "cause": "deterministic_probability",
             "deterministic_mechanisms": [_format_mech(m) for m in deterministic],
             "deterministic_instance_count": deterministic_instances,
+            **(
+                {"deterministic_repeat_locations": det_loc_dicts}
+                if det_loc_dicts is not None
+                else {}
+            ),
         }
         if deterministic
         else {}
@@ -124,9 +153,14 @@ def check_probability_bounds(
             template.mechanism.shifted(template.absolute_start)
             for template in violating_templates
         ]
+        viol_locs = (
+            [_template_location(t) for t in violating_templates]
+            if has_repeats
+            else None
+        )
         lines: list[str] = []
         tag_counts: Counter[str] = Counter()
-        for template, mech in zip(violating_templates, violations):
+        for idx, (template, mech) in enumerate(zip(violating_templates, violations)):
             p = mech.probability
             tag, hint = _prob_label(p)
             tag_counts[tag] += _template_multiplicity(template)
@@ -135,7 +169,10 @@ def check_probability_bounds(
                     f"L{o}" for o in sorted(mech.observables)
                 ]
                 targets = (" " + " ".join(target_parts)) if target_parts else ""
-                lines.append(f"error({p}){targets} — {hint}")
+                loc_tag = (
+                    _format_repeat_tag(viol_locs[idx]) if viol_locs is not None else ""
+                )
+                lines.append(f"error({p}){targets} — {hint}{loc_tag}")
         counter = "; ".join(lines)
         if len(violations) > max_shown:
             counter += f" (and {len(violations) - max_shown} more)"
@@ -143,7 +180,8 @@ def check_probability_bounds(
             # The p = 1 sub-finding stays visible next to the error.
             counter += "; p = 1: " + "; ".join(
                 f"{_format_mech(m)} — deterministic flip"
-                for m in deterministic[:max_shown]
+                + (_format_repeat_tag(det_locs[idx]) if det_locs is not None else "")
+                for idx, m in enumerate(deterministic[:max_shown])
             )
             if len(deterministic) > max_shown:
                 counter += f" (and {len(deterministic) - max_shown} more)"
@@ -192,15 +230,25 @@ def check_probability_bounds(
                 "cause": "out_of_range_probability",
                 "mechanisms": [_format_mech(m) for m in violations],
                 "instance_count": total_instances,
+                **(
+                    {"repeat_locations": [loc.to_dict() for loc in viol_locs]}
+                    if viol_locs is not None
+                    else {}
+                ),
             },
         )
 
     if deterministic:
         shown = "; ".join(
-            f"{_format_mech(m)} — deterministic flip" for m in deterministic[:max_shown]
+            f"{_format_mech(m)} — deterministic flip"
+            + (_format_repeat_tag(det_locs[idx]) if det_locs is not None else "")
+            for idx, m in enumerate(deterministic[:max_shown])
         )
         if len(deterministic) > max_shown:
             shown += f" (and {len(deterministic) - max_shown} more)"
+        det_only_data = dict(deterministic_data)
+        if det_loc_dicts is not None:
+            det_only_data["repeat_locations"] = det_loc_dicts
         return PropertyResult(
             name="probability_bounds",
             passed=False,
@@ -217,7 +265,7 @@ def check_probability_bounds(
                 "DEMs were merged; fold a genuine fixed flip into the circuit (or "
                 "the detector and observable definitions) and remove it from the DEM."
             ),
-            counter_example_data=deterministic_data,
+            counter_example_data=det_only_data,
         )
 
     return PropertyResult(
@@ -249,12 +297,22 @@ def check_high_probability_mechanisms(
 
     Metric moved: calibration error, logical error rate p_L
 
-        Three findings, each mechanism reported per finding:
+        Three findings. ``high`` and ``coin_flip`` judge *events*: an event is
+        an effective target set, at the XOR fold of the rates of every line
+        flipping exactly it. The verdict, cause, counter-example and message are
+        therefore unchanged by splitting, merging or reordering lines that keep
+        the distribution (``tests/test_semantic_invariance.py``):
 
-        - ``high``: probability above ``threshold``;
+        - ``high``: an event with rate above ``threshold``; a live line with a
+          rate outside ``[0, 1/2)`` above ``threshold`` is reported as written,
+          since there the fold no longer bounds its lines, and so is any line
+          above ``threshold`` whose event holds such a line (a negative or NaN
+          sibling does not hide it);
         - ``coin_flip`` (absorbs the former ``gauge_detectors``, still accepted
-          as an alias that runs this finding only): probability within ``tol``
-          of 0.5, no observable flip and at least one detector. Such a
+          as an alias that runs this finding only): an event with rate within
+          ``tol`` of 0.5, no observable flip and at least one detector (a line
+          within ``tol`` of 0.5 is judged as written when a sibling's rate is
+          negative or NaN). Such a
           mechanism fires on every other shot and carries no error information;
           it is intentional in subsystem codes (for example Bacon-Shor, with
           ``allow_gauge_detectors`` in Stim) and a construction bug in a
@@ -312,17 +370,18 @@ def check_high_probability_mechanisms(
         Pauli mechanism. Set it only on models that are dominated by heralded
         erasure.
 
-        **Shift-invariance.** The ``high`` and ``coin_flip`` predicates read only
-        the mechanism probability and whether its detector and observable sets are
-        empty (``allow_erasure`` changes the threshold, not the predicate), and a
-        repeat changes none of these, so both findings evaluate one template per
-        mechanism position (``_iter_repeat_templates``) and report shifted
-        witnesses with an instance count. Only a declared ``max_load`` flattens the
-        model: a detector's load sums mechanisms across repeat iterations, so the
-        check is cross-scope.
+        **Repeats.** Lines of different repeat iterations can share a target set,
+        so ``high`` and ``coin_flip`` fold through the shared cross-scope
+        reduction, which reports one representative per event with an instance
+        count when it can. A template-level bound skips the reduction whenever
+        no event can reach the threshold (``_combined_rate_cannot_exceed``). A
+        declared ``max_load`` flattens the model: a detector's load sums
+        mechanisms across repeat iterations.
 
-        Property: ∀m ∈ mechanisms, p(m) ≤ threshold, and
-        (|p(m) − 0.5| ≤ tol ∧ obs(m) = ∅) → det(m) = ∅, and, when ``max_load``
+        Property: for every event e (a nonempty effective target set at the
+        folded rate p(e)), p(e) ≤ threshold, every line outside [0, 1/2) is at
+        most threshold, and (|p(e) − 0.5| ≤ tol ∧ obs(e) = ∅) → det(e) = ∅,
+        and, when ``max_load``
         is declared, ∀d ∈ detectors, xor_fold({p(m) : d ∈ det(m)}) ≤ max_load
         (threshold defaults to 0.3; mechanisms at or below the threshold pass)
 
@@ -332,8 +391,16 @@ def check_high_probability_mechanisms(
         ``allow_erasure=True``), or subsystem-code DEMs where ``p ≈ 0.5``
         ``coin_flip`` mechanisms are intentional gauge degrees of freedom.
     """
+    orig_model = model
+    model = _semantic_view(model)
     return _high_probability_mechanisms(
-        model, threshold, allow_erasure, tol, _HIGH_PROBABILITY_CLASSES, max_load
+        model,
+        threshold,
+        allow_erasure,
+        tol,
+        _HIGH_PROBABILITY_CLASSES,
+        max_load,
+        source_model=orig_model,
     )
 
 
@@ -415,6 +482,115 @@ def _detector_loads(
     return {d: _xor_fold(ps) for d, ps in by_detector.items()}, None
 
 
+# A combined rate is the XOR fold of rates in [0, 1], which never exceeds
+# their sum. The relative margin keeps the bound safe against rounding in
+# both sums (each is a few hundred float additions or fewer per class).
+_COMBINED_BOUND_MARGIN = 1e-6
+# Above this many iteration combinations the exact coincidence count is not
+# computed and every instance is assumed to coincide (a weaker, still safe bound).
+_COINCIDENCE_ENUMERATION_LIMIT = 1 << 16
+
+
+def _max_offset_coincidence(repeat_axes: tuple[tuple[int, int], ...]) -> int:
+    """Largest number of a template's instances that share one detector offset.
+
+    Instance offsets are ``sum(k_j * stride_j)`` with ``0 <= k_j < count_j``.
+    Zero-stride axes repeat every offset; one nonzero-stride axis gives
+    distinct offsets; several nonzero-stride axes can coincide, so their sum
+    distribution is counted exactly when small, else bounded by the product.
+    """
+    same = 1
+    moving: list[tuple[int, int]] = []
+    for count, stride in repeat_axes:
+        if count <= 0:
+            return 0
+        if stride == 0:
+            same *= count
+        else:
+            moving.append((count, stride))
+    if len(moving) <= 1:
+        return same
+    total = 1
+    for count, _stride in moving:
+        total *= count
+    if total > _COINCIDENCE_ENUMERATION_LIMIT:
+        return same * total
+    sums: Counter[int] = Counter({0: 1})
+    for count, stride in moving:
+        nxt: Counter[int] = Counter()
+        for offset, ways in sums.items():
+            for k in range(count):
+                nxt[offset + k * stride] += ways
+        sums = nxt
+    return same * max(sums.values())
+
+
+def _combined_rate_cannot_exceed(model: ErrorModel, threshold: float) -> bool:
+    """Whether no group of lines sharing a target set can fold above ``threshold``.
+
+    Two lines with the same consumer signature have the same signature
+    *shape* (detectors relative to their smallest one, and observables) and
+    the same smallest detector. Every instance of a template has its smallest
+    detector at the template's start plus a sum of repeat strides, so its
+    residue modulo ``g``, the gcd of every nonzero stride in the model, is the
+    template's. Lines that can share a target set therefore come from
+    templates with the same shape and, when the signature has a detector, the
+    same residue. One template contributes at most ``_max_offset_coincidence``
+    instances to one group (all of them when its signature has no detector).
+    The sum, over the templates of one key, of rate times that count bounds the
+    rate sum of every group, and a combined rate (an XOR fold of rates in
+    [0, 1]) never exceeds that sum. Groups holding a rate outside [0, 1] never
+    report, so such lines are left out. Exact as a skip test: it returns True
+    only when the full reduction could not report anything. O(templates).
+    """
+    templates = _iter_repeat_templates(model)
+    modulus = 0
+    for template in templates:
+        for count, stride in template.repeat_axes:
+            if count > 1 and stride:
+                modulus = math.gcd(modulus, abs(stride))
+    bound: dict[object, float] = {}
+    if modulus == 0:
+        for template in templates:
+            rate = template.mechanism.probability
+            if not (math.isfinite(rate) and 0.0 < rate <= 1.0):
+                continue
+            dets, obs = _consumer_signature(template.mechanism)
+            if dets and template.absolute_start:
+                shift = template.absolute_start
+                dets = frozenset(d + shift for d in dets)
+            key: object = (dets, obs)
+            copies = (
+                _max_offset_coincidence(template.repeat_axes)
+                if dets
+                else _template_multiplicity(template)
+            )
+            total = bound.get(key, 0.0) + rate * copies
+            if total * (1.0 + _COMBINED_BOUND_MARGIN) > threshold:
+                return False
+            bound[key] = total
+        return True
+    for template in templates:
+        rate = template.mechanism.probability
+        if not (math.isfinite(rate) and 0.0 < rate <= 1.0):
+            continue
+        dets, obs = _consumer_signature(template.mechanism)
+        if dets:
+            low = min(dets)
+            start = low + template.absolute_start
+            residue = start % modulus
+            key = (frozenset(d - low for d in dets), obs, residue)
+            copies = _max_offset_coincidence(template.repeat_axes)
+        else:
+            key = (frozenset(), obs, None)
+            copies = _template_multiplicity(template)
+        total = bound.get(key, 0.0) + rate * copies
+        if total * (1.0 + _COMBINED_BOUND_MARGIN) > threshold:
+            return False
+        bound[key] = total
+    return True
+
+
 def _high_probability_mechanisms(
     model: ErrorModel,
     threshold: float,
@@ -422,7 +598,11 @@ def _high_probability_mechanisms(
     tol: float,
     classes: tuple[str, ...],
     max_load: float | None = None,
+    *,
+    source_model: ErrorModel | None = None,
 ) -> PropertyResult:
+    orig_model = model if source_model is None else source_model
+    has_repeats = _has_repeat_blocks(orig_model)
     if not isinstance(allow_erasure, bool):
         return PropertyResult(
             name="high_probability_mechanisms",
@@ -503,37 +683,166 @@ def _high_probability_mechanisms(
             key=lambda x: (-x[1], x[0]),
         )
     effective_threshold = 1.0 if allow_erasure else threshold
-    violating_templates = (
+
+    # Both findings judge each event, "these targets flip", at its rate: the
+    # XOR fold over every line with that effective target set. Splitting a
+    # line into lines that fold to its rate, merging lines, or reordering them
+    # describes the same distribution and so leaves the verdict, the cause and
+    # the reported events unchanged. A
+    # single line is the event of one line. The promise covers rates in
+    # [0, 1/2); a line outside that domain with a rate above the threshold is
+    # reported as written, since there the fold no longer bounds its lines
+    # (two error(0.9) lines fold to 0.18).
+    def _out_of_domain(p: float) -> bool:
+        return not (0.0 <= p < 0.5)
+
+    out_of_domain_templates = (
         [
             template
             for template in _iter_repeat_templates(model)
-            if template.mechanism.probability > effective_threshold
+            if _out_of_domain(template.mechanism.probability)
+            and template.mechanism.probability > effective_threshold
+            # a line that flips nothing describes no event; null_mechanism
+            # reports it
+            and _is_live(template.mechanism)
         ]
         if "high" in classes
         else []
     )
-    violations = [
-        template.mechanism.shifted(template.absolute_start)
-        for template in violating_templates
-    ]
-    # The coin-flip predicate reads only the probability and whether the
-    # observable and detector sets are empty, all unchanged by a repeat shift,
-    # so one template per mechanism position suffices (O(1) in repeat counts).
-    coin_flip_templates = (
-        [
-            template
-            for template in _iter_repeat_templates(model)
-            if abs(template.mechanism.probability - 0.5) <= tol
-            and not template.mechanism.observables
-            and template.mechanism.detectors
-        ]
-        if "coin_flip" in classes
-        else []
+    # The skip bound keys lines by the decoder-facing union of ^ components,
+    # which equals the effective target set unless components overlap.
+    overlapping = ("high" in classes or "coin_flip" in classes) and (
+        _has_overlapping_components(model)
     )
-    coin_flips = [
-        template.mechanism.shifted(template.absolute_start)
-        for template in coin_flip_templates
-    ]
+    need_high = "high" in classes and (
+        overlapping or not _combined_rate_cannot_exceed(model, effective_threshold)
+    )
+    need_coin = "coin_flip" in classes and (
+        overlapping or not _combined_rate_cannot_exceed(model, 0.5 - tol)
+    )
+    states: dict[
+        tuple[frozenset[int], frozenset[int]], tuple[int, float, list[float] | None]
+    ] = {}
+    multiplicity = 1
+    if need_high or need_coin:
+        if overlapping:
+            # Per effective target set (the shared reduction keys by the
+            # decoder-facing union of ^ components).
+            states = dict(_effective_signature_states(model))
+        else:
+            reduction = _cross_scope_reduction(model)
+            # A target set seen once keeps no rate list: its one rate is the fold.
+            states = {
+                sig: (count, folded, rates if rates is not None else [folded])
+                for sig, (count, folded, rates) in reduction.signature_states.items()
+            }
+            multiplicity = reduction.multiplicity
+
+    def _valid(rates: list[float] | None) -> bool:
+        return rates is not None and all(
+            math.isfinite(r) and 0.0 <= r <= 1.0 for r in rates
+        )
+
+    def _event(sig: tuple[frozenset[int], frozenset[int]], rate: float) -> str:
+        dets, obs = sig
+        targets = [f"D{d}" for d in sorted(dets)] + [f"L{o}" for o in sorted(obs)]
+        # 12 significant digits: a rewrite that keeps the distribution moves
+        # the fold by a few units of rounding, not the reported event.
+        return f"error({rate:.12g}) " + " ".join(targets)
+
+    # (rate, sort key, formatted event, direct_loc, exact_rate_filter)
+    high_events: list[tuple[float, tuple, str, RepeatLocation | None, float | None]] = (
+        []
+    )
+    if need_high:
+        for sig, (_count, folded, rates) in states.items():
+            if (
+                (sig[0] or sig[1])
+                and _valid(rates)
+                and not any(_out_of_domain(r) for r in rates or ())
+                and folded > effective_threshold
+            ):
+                high_events.append(
+                    (
+                        folded,
+                        (sorted(sig[0]), sorted(sig[1])),
+                        _event(sig, folded),
+                        None,
+                        None,
+                    )
+                )
+            elif (sig[0] or sig[1]) and any(_out_of_domain(r) for r in rates or ()):
+                # The fold does not judge an event holding a rate outside
+                # [0, 1/2) (negative and NaN rates included), so its lines are
+                # judged as written: a line above the threshold is reported
+                # even when a sibling's rate is undefined. Out-of-domain lines
+                # are reported below from their templates.
+                for r in rates or ():
+                    if not _out_of_domain(r) and r > effective_threshold:
+                        high_events.append(
+                            (
+                                r,
+                                (sorted(sig[0]), sorted(sig[1])),
+                                _event(sig, r),
+                                None,
+                                r,
+                            )
+                        )
+    high_instances = len(high_events) * multiplicity + sum(
+        _template_multiplicity(t) for t in out_of_domain_templates
+    )
+    ood_repeat_index = (
+        build_repeat_index(orig_model)
+        if has_repeats and model is not orig_model and out_of_domain_templates
+        else None
+    )
+    for template in out_of_domain_templates:
+        m = template.mechanism.shifted(template.absolute_start)
+        direct_loc: RepeatLocation | None = None
+        if has_repeats:
+            direct_loc = (
+                ood_repeat_index.locate(template.first_flat_index)
+                if ood_repeat_index is not None
+                else _template_location(template)
+            )
+        high_events.append(
+            (
+                m.probability,
+                (sorted(m.detectors), sorted(m.observables)),
+                _format_mech(m),
+                direct_loc,
+                None,
+            )
+        )
+    high_events.sort(key=lambda e: (-e[0], e[1]))
+    coin_events: list[tuple[float, tuple, str]] = []
+    if need_coin:
+        for sig, (_count, folded, rates) in states.items():
+            if not sig[0] or sig[1]:
+                continue
+            if _valid(rates):
+                if abs(folded - 0.5) <= tol:
+                    coin_events.append(
+                        (folded, (sorted(sig[0]), sorted(sig[1])), _event(sig, folded))
+                    )
+                continue
+            # A negative or NaN sibling leaves the fold undefined, so the lines
+            # are judged as written, as for ``high``. A valid line within tol
+            # of 1/2 is a coin flip whatever rate q in [0, 1] its siblings
+            # were meant to have: the fold minus 1/2 is (p - 1/2)(1 - 2q).
+            coins = [
+                r
+                for r in rates or ()
+                if math.isfinite(r) and 0.0 <= r <= 1.0 and abs(r - 0.5) <= tol
+            ]
+            if coins:
+                coin_events.append(
+                    (coins[0], (sorted(sig[0]), sorted(sig[1])), _event(sig, coins[0]))
+                )
+        coin_events.sort(key=lambda e: e[1])
+    coin_instances = len(coin_events) * multiplicity
+    violations = high_events
+    coin_flips = coin_events
     # A negative or NaN probability passes every predicate above (``nan > t``
     # and ``-0.1 > t`` are False), so it must not be reported as a pass.
     invalid_templates = (
@@ -638,53 +947,123 @@ def _high_probability_mechanisms(
             )
             data["invalid_probability_mechanisms"] = invalid_shown
         if violations:
-            offenders_sorted = sorted(
-                violations, key=lambda m: m.probability, reverse=True
-            )
-            worst = offenders_sorted[0]
-            targets = " ".join(f"D{d}" for d in sorted(worst.detectors))
-            obs_str = (
-                (" " + " ".join(f"L{o}" for o in sorted(worst.observables)))
-                if worst.observables
-                else ""
-            )
+            worst = violations[0][2]
+            high_repeat_locs: list[RepeatLocation] | None = None
+            worst_tag = ""
+            if has_repeats:
+                folded_sigs = [
+                    (frozenset(d), frozenset(o))
+                    for _r, (d, o), _e, loc, exact_r in violations
+                    if loc is None and exact_r is None
+                ]
+                located_folded = (
+                    _locate_signature_locations(
+                        model,
+                        folded_sigs,
+                        use_effective=True,
+                        max_per_signature=1,
+                        live_only=True,
+                        source_model=orig_model,
+                    )
+                    if folded_sigs
+                    else {}
+                )
+                resolved: list[RepeatLocation | None] = []
+                for _r, (d, o), _e, loc, exact_r in violations:
+                    if loc is not None:
+                        resolved.append(loc)
+                    else:
+                        sig = (frozenset(d), frozenset(o))
+                        if exact_r is not None:
+                            matched = _locate_signature_locations(
+                                model,
+                                [sig],
+                                use_effective=True,
+                                max_per_signature=1,
+                                live_only=True,
+                                source_model=orig_model,
+                                predicate=lambda m, tr=exact_r: m.probability == tr,
+                            )
+                            entries = matched.get(sig, [])
+                        else:
+                            entries = located_folded.get(sig, [])
+                        resolved.append(entries[0][1] if entries else None)
+                high_repeat_locs = [loc for loc in resolved if loc is not None]
+                if resolved and resolved[0] is not None:
+                    worst_tag = _format_repeat_tag(resolved[0])
             counters.append(
-                f"error({worst.probability}) {targets}{obs_str} "
-                f"— highest probability mechanism (threshold: {effective_threshold})"
+                f"{worst}{worst_tag} — highest probability mechanism (threshold: "
+                f"{effective_threshold})"
             )
-            total_instances = sum(
-                _template_multiplicity(t) for t in violating_templates
+            # Lines judged as written can share a target set.
+            distinct = len(
+                {(tuple(d), tuple(o)) for _r, (d, o), _e, _loc, _er in violations}
             )
             messages.append(
-                f"Found {total_instances} mechanism instance(s) across "
-                f"{len(violations)} distinct location(s) with probability > "
-                f"{effective_threshold}. "
+                f"Found {high_instances} event(s) across {distinct} "
+                f"distinct target set(s) with probability > {effective_threshold}, "
+                f"the rate of an event being the XOR fold of the lines that flip "
+                f"exactly its targets. "
                 f"On a low-noise device this is unexpected and may indicate that "
                 f"probabilities were summed (p1 + p2) instead of correctly combined "
                 f"(p1 + p2 - 2*p1*p2) when merging sub-circuit DEMs. Consider "
                 f"reviewing DEM generation code or passing a higher threshold to "
                 f"check_high_probability_mechanisms if high noise is intentional."
             )
-            data["mechanisms"] = [_format_mech(m) for m in violations]
-            data["instance_count"] = total_instances
+            data["mechanisms"] = [e[2] for e in violations]
+            data["instance_count"] = high_instances
+            if high_repeat_locs:
+                data["repeat_locations"] = [loc.to_dict() for loc in high_repeat_locs]
         if coin_flips:
-            shown = [_format_mech(m) for m in coin_flips]
-            counter = "; ".join(shown[:_MAX_SHOWN])
+            shown = [e[2] for e in coin_flips]
+            coin_repeat_locs = None
+            if has_repeats:
+                coin_sigs = [
+                    (frozenset(d), frozenset(o)) for _r, (d, o), _e in coin_flips
+                ]
+                located = _locate_signature_locations(
+                    model,
+                    coin_sigs,
+                    use_effective=True,
+                    max_per_signature=1,
+                    live_only=True,
+                    source_model=orig_model,
+                )
+                coin_repeat_locs = [
+                    located[sig][0][1]
+                    for sig in coin_sigs
+                    if sig in located and located[sig]
+                ]
+                shown_text = [
+                    e[2]
+                    + (
+                        _format_repeat_tag(located[sig][0][1])
+                        if sig in located and located[sig]
+                        else ""
+                    )
+                    for e, sig in zip(coin_flips[:_MAX_SHOWN], coin_sigs[:_MAX_SHOWN])
+                ]
+            else:
+                shown_text = shown[:_MAX_SHOWN]
+            counter = "; ".join(shown_text)
             if len(shown) > _MAX_SHOWN:
                 counter += f" (and {len(shown) - _MAX_SHOWN} more)"
             counters.append(f"p ≈ 0.5, no observable: {counter}")
-            coin_flip_instances = sum(
-                _template_multiplicity(t) for t in coin_flip_templates
-            )
             messages.append(
-                f"Found {coin_flip_instances} mechanism instance(s) across "
-                f"{len(coin_flips)} distinct location(s) with probability ≈ 0.5 "
+                f"Found {coin_instances} event(s) across "
+                f"{len(coin_flips)} distinct target set(s) with probability ≈ 0.5 "
                 "and no observable flip (coin-flip mechanisms): they fire on "
                 "every other shot and carry no error information. Expected in "
                 "subsystem (e.g. Bacon-Shor) codes; a bug in stabilizer codes."
             )
             data["coin_flip_mechanisms"] = shown
-            data["coin_flip_instance_count"] = coin_flip_instances
+            data["coin_flip_instance_count"] = coin_instances
+            if coin_repeat_locs:
+                data["coin_flip_repeat_locations"] = [
+                    loc.to_dict() for loc in coin_repeat_locs
+                ]
+                if "repeat_locations" not in data:
+                    data["repeat_locations"] = data["coin_flip_repeat_locations"]
         if overloaded:
             assert max_load is not None
             lines = [
@@ -714,9 +1093,12 @@ def _high_probability_mechanisms(
 
     parts: list[str] = []
     if "high" in classes:
-        parts.append(f"all mechanism probabilities are ≤ {effective_threshold}")
+        parts.append(
+            f"every event's probability, the XOR fold of the lines flipping "
+            f"its targets, is ≤ {effective_threshold}"
+        )
     if "coin_flip" in classes:
-        parts.append("no mechanism has probability ≈ 0.5 without an observable flip")
+        parts.append("no event has probability ≈ 0.5 without an observable flip")
     if "load" in classes and max_load is not None:
         if load_unevaluated is not None:
             parts.append(

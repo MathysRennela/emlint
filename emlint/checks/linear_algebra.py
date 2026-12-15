@@ -26,6 +26,7 @@ from emlint.checks._common import (
     _require_max_shown,
 )
 from emlint.checks._gf2 import _gf2_rank_and_dependencies
+from emlint.checks._repeat import _iter_repeat_templates, _semantic_view
 
 
 def check_linear_independence(
@@ -377,12 +378,18 @@ def check_observable_independence(
         ``skipped`` because incidence rank is undefined (the report discloses
         the model as vacuous).
 
-        **Shift-invariance.** Not template-local: the GF(2) rank depends on how
-        shifted copies overlap, so the check evaluates ``model.flattened()``.
+        **Shift-invariance.** Template-local. A repeat shifts detector IDs but
+        never observable IDs, so every instance of a repeat-body mechanism has
+        the observable column of its template. Repeating a column changes
+        neither the rank of the observable rows nor which sets of rows sum to
+        zero, so the check uses one column per template
+        (``_iter_repeat_templates``, which skips count-0 repeats) and its
+        result equals the flattened one.
 
         Property: the observable-incidence rows are linearly independent over
         GF(2), unless ``allow_dependent_observables`` waives it (``skipped``).
     """
+    model = _semantic_view(model)
     name = "observable_independence"
     _require_max_shown(max_shown)
     ordered_obs = sorted(model.observables)
@@ -404,7 +411,13 @@ def check_observable_independence(
         )
     # A p = 0 mechanism never fires: it gives no observable support (as in
     # Stim, which drops it), so it must not mask an unsupported observable.
-    mechs = [m for m in model.flattened() if m.probability != 0.0]
+    # One column per repeat-body position: observable IDs are not shifted, so
+    # the other iterations would only repeat this column.
+    mechs = [
+        t.mechanism
+        for t in _iter_repeat_templates(model)
+        if t.mechanism.probability != 0.0
+    ]
     if not mechs and len(ordered_obs) <= 1:
         return PropertyResult(
             name=name,
@@ -512,6 +525,7 @@ def check_detector_redundancy(
 
         Property: |D| − rank(detector rows) = ``expected_redundancy``.
     """
+    model = _semantic_view(model)
     name = "detector_redundancy"
     _require_max_shown(max_shown)
     if expected_redundancy is None:

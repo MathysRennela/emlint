@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 import subprocess
@@ -14,6 +15,8 @@ from helpers import assert_failed
 
 import emlint
 from emlint.checks import ALL_CHECKS
+from emlint.model import ErrorMechanism
+from emlint.report import PropertyResult, Report
 from emlint.relate import (
     RELATION_PREDICATES,
     relation_complete_support,
@@ -104,7 +107,7 @@ def test_toy_trio_faithful_pruned_hallucinated() -> None:
     assert not r_faithful.has_errors()
     assert not r_faithful.has_warnings()
     assert r_faithful.diagnostics["reference_derivation"] == {
-        "decompose_errors": True,
+        "decompose_errors": False,
         "approximate_disjoint_errors": True,
         "flatten_loops": True,
     }
@@ -298,7 +301,7 @@ def test_cli_relate_exit_codes(tmp_path: Path) -> None:
     assert res_ok.returncode == 0
     payload = json.loads(res_ok.stdout)
     assert payload["all_passed"] is True
-    assert payload["diagnostics"]["reference_derivation"]["decompose_errors"] is True
+    assert payload["diagnostics"]["reference_derivation"]["decompose_errors"] is False
 
     # Exit 2 when relation_intent is omitted
     res_inc = subprocess.run(
@@ -356,7 +359,7 @@ def test_cli_relate_unparseable_input_is_exit_3(tmp_path: Path, swap: bool) -> N
 
 
 def test_derived_intent_compares_probabilities(tmp_path: Path) -> None:
-    """R2 (issue #308): a DEM whose every probability differs from the
+    """A DEM whose every probability differs from the
     derivation fails relation_probability_policy at warning (exit 2) under
     relation_intent=derived; JSON says probabilities were compared."""
     from emlint.cli import main
@@ -572,3 +575,224 @@ def test_support_faithful_keeps_the_one_way_range_check():
         context={"relation_intent": "support_faithful"},
     )
     assert report.results[0].passed
+
+
+def test_support_ignores_one_sided_signature_below_floor() -> None:
+    """A probability-0 mechanism changes no distribution, so
+    relation_justified_support
+    discloses it instead of failing at error; a real extra one still fails."""
+    circuit = stim.Circuit.generated(
+        "repetition_code:memory",
+        distance=3,
+        rounds=3,
+        after_clifford_depolarization=0.01,
+    )
+    derived = circuit.detector_error_model(decompose_errors=True)
+    ctx = {"relation_intent": "derived"}
+    zero = derived + stim.DetectorErrorModel("error(0) D0 D5")
+    report = emlint.relate(zero, circuit, context=ctx)
+    r1a = next(r for r in report.results if r.name == "relation_justified_support")
+    assert r1a.passed, r1a.message
+    assert "1 signature(s) on one side only" in r1a.message and "D0 D5" in r1a.message
+    assert report.all_passed()
+    real = derived + stim.DetectorErrorModel("error(0.001) D0 D5")
+    r1a = next(
+        r
+        for r in emlint.relate(real, circuit, context=ctx).results
+        if r.name == "relation_justified_support"
+    )
+    assert not r1a.passed and r1a.severity == "error"
+    assert r1a.counter_example_data["ignored_below_floor_count"] == 0
+
+
+def test_probability_policy_flags_rate_bug_hidden_by_absolute_tolerance() -> None:
+    """A converter that writes q = p/3 instead of the exact Pauli-component rate
+    (a real bug found by J. Luo and Y. Suzuki, arXiv:2611.20501).
+    At p = 1e-4 every merged probability is within 1e-6 absolute, but the
+    relative deviation exposes the bug; the exact DEM still passes."""
+    p = 1e-4
+    exact = stim.Circuit.generated(
+        "surface_code:rotated_memory_z",
+        distance=3,
+        rounds=3,
+        after_clifford_depolarization=p,
+    )
+    buggy = stim.Circuit()
+    for inst in exact.flattened():
+        if inst.name == "DEPOLARIZE1":
+            for gate in ("X_ERROR", "Y_ERROR", "Z_ERROR"):
+                buggy.append(gate, inst.targets_copy(), p / 3)
+        elif inst.name == "DEPOLARIZE2":
+            # Each of the 15 two-qubit Paulis as an independent error at p/15.
+            targets = [t.value for t in inst.targets_copy()]
+            for a, b in zip(targets[::2], targets[1::2]):
+                for pa in "IXYZ":
+                    for pb in "IXYZ":
+                        if pa == pb == "I":
+                            continue
+                        paulis = [
+                            stim.target_pauli(q, g)
+                            for q, g in ((a, pa), (b, pb))
+                            if g != "I"
+                        ]
+                        buggy.append("CORRELATED_ERROR", paulis, p / 15)
+        else:
+            buggy.append(inst)
+    dem = buggy.detector_error_model(decompose_errors=True)
+    ctx = {"relation_intent": "derived"}
+    r2 = emlint.relate(dem, exact, context=ctx).results[-1]
+    assert r2.name == "relation_probability_policy"
+    assert not r2.passed and r2.severity == "warning", r2.message
+    data = r2.counter_example_data
+    assert data["relative_only_count"] == data["mismatched_count"] > 0
+    assert data["max_relative_deviation"] > 1e-6
+    clean = emlint.relate(exact.detector_error_model(), exact, context=ctx)
+    assert clean.all_passed()
+    assert "largest relative deviation" in clean.results[-1].message
+
+
+def _repetition_circuit() -> stim.Circuit:
+    return stim.Circuit.generated(
+        "repetition_code:memory",
+        distance=3,
+        rounds=3,
+        after_clifford_depolarization=0.01,
+    )
+
+
+def _result(report: Report, name: str) -> PropertyResult:
+    return next(r for r in report.results if r.name == name)
+
+
+def test_support_ignores_nonzero_rate_below_floor() -> None:
+    """A one-sided signature at 1e-16 is below the floor, like p = 0."""
+    circuit = _repetition_circuit()
+    dem = circuit.detector_error_model(decompose_errors=True)
+    dem += stim.DetectorErrorModel("error(1e-16) D0 D5")
+    report = emlint.relate(dem, circuit, context={"relation_intent": "derived"})
+    r1a = _result(report, "relation_justified_support")
+    assert r1a.passed and "D0 D5" in r1a.message, r1a.message
+    assert report.all_passed()
+
+
+def test_complete_support_ignores_reference_signature_below_floor() -> None:
+    """R1b mirrors R1a: a reference-only signature below the floor is
+    disclosed, not failed on; the same signature at 1e-3 fails."""
+    circuit = _repetition_circuit()
+    dem = circuit.detector_error_model(decompose_errors=True)
+    ctx = {"relation_intent": "derived"}
+    for rate, passes in ((1e-16, True), (1e-3, False)):
+        ref = circuit.copy()
+        ref.insert(
+            1,  # after the initial reset, which would erase it
+            stim.CircuitInstruction(
+                "CORRELATED_ERROR", [stim.target_x(0), stim.target_x(4)], [rate]
+            ),
+        )
+        r1b = _result(emlint.relate(dem, ref, context=ctx), "relation_complete_support")
+        assert r1b.passed is passes, (rate, r1b.message)
+        if passes:
+            assert "1 signature(s) on one side only" in r1b.message
+        else:
+            assert r1b.severity == "error"
+            assert r1b.counter_example_data["ignored_below_floor_count"] == 0
+
+
+@pytest.mark.parametrize("bad", [-1e-3, float("nan")])
+def test_support_never_ignores_invalid_one_sided_rate(bad: float) -> None:
+    """A negative or NaN rate is not 'below the floor': R1a fails on it."""
+    circuit = _repetition_circuit()
+    dem = circuit.detector_error_model(decompose_errors=True)
+    model = emlint.frontends.from_stim_dem(
+        dem + stim.DetectorErrorModel("error(0.001) D0 D5")
+    )
+    *rest, last = model.error_mechanisms
+    assert isinstance(last, ErrorMechanism)
+    model = dataclasses.replace(
+        model,
+        error_mechanisms=[*rest, dataclasses.replace(last, probability=bad)],
+    )
+    report = emlint.relate(model, circuit, context={"relation_intent": "derived"})
+    r1a = _result(report, "relation_justified_support")
+    assert not r1a.passed and r1a.severity == "error", r1a.message
+    assert r1a.counter_example_data["ignored_below_floor_count"] == 0
+
+
+def test_looser_absolute_tolerance_turns_relative_criterion_off() -> None:
+    """An explicit looser absolute tolerance must loosen the
+    comparison; p = 0.05 against 0.0501 passes at 1e-3, fails at the default."""
+    circuit = stim.Circuit("X_ERROR(0.0501) 0\nM 0\nDETECTOR rec[-1]")
+    dem = stim.DetectorErrorModel("error(0.05) D0")
+    ctx = {"relation_intent": "derived"}
+    loose = _result(
+        emlint.relate(dem, circuit, context=ctx, probability_tolerance=1e-3),
+        "relation_probability_policy",
+    )
+    assert loose.passed, loose.message
+    assert "relative criterion is off" in loose.message
+    default = _result(
+        emlint.relate(dem, circuit, context=ctx), "relation_probability_policy"
+    )
+    assert not default.passed
+    assert default.counter_example_data["relative_caution"] == 1e-6
+
+
+def _non_graphlike_circuit() -> stim.Circuit:
+    """Minimal circuit with a weight-3 hyperedge (D0 D1 D2) that cannot decompose."""
+    return stim.Circuit("""
+        R 0 1 2
+        X_ERROR(0.01) 0
+        CX 0 1
+        CX 0 2
+        M 0 1 2
+        DETECTOR rec[-3]
+        DETECTOR rec[-2]
+        DETECTOR rec[-1]
+        OBSERVABLE_INCLUDE(0) rec[-3]
+        """)
+
+
+def test_relate_non_graphlike_circuit_passes_by_default() -> None:
+    """Non-graphlike qLDPC-style circuits must work with default decompose_errors=False."""
+    circuit = _non_graphlike_circuit()
+    with pytest.raises(ValueError, match="Failed to decompose"):
+        circuit.detector_error_model(decompose_errors=True)
+    dem = circuit.detector_error_model(decompose_errors=False)
+    report = emlint.relate(dem, circuit, context={"relation_intent": "derived"})
+    assert report.all_passed()
+    assert not report.has_errors()
+    assert not report.has_warnings()
+    assert report.diagnostics["reference_derivation"]["decompose_errors"] is False
+
+
+def test_relate_explicit_decompose_errors_failure_is_inconclusive() -> None:
+    """Explicitly requesting decompose_errors=True on a non-graphlike circuit
+    returns inconclusive instead of crashing with an unhandled ValueError."""
+    circuit = _non_graphlike_circuit()
+    dem = circuit.detector_error_model(decompose_errors=False)
+    report = emlint.relate(
+        dem,
+        circuit,
+        context={"relation_intent": "derived"},
+        decompose_errors=True,
+    )
+    assert report.has_inconclusive()
+    assert all(r.status == "inconclusive" for r in report.results)
+    assert "decompose_errors=False" in report.results[0].message
+    assert "error" in report.diagnostics["reference_derivation"]
+
+
+def test_relate_non_deterministic_circuit_still_raises() -> None:
+    """Only decomposition failures are inconclusive; a circuit with no reference
+    DEM at all (non-deterministic detector) raises under either
+    decompose_errors setting, so the CLI exits 3 (invalid input)."""
+    circuit = stim.Circuit("R 0\nH 0\nM 0\nDETECTOR rec[-1]")
+    dem = stim.DetectorErrorModel("detector D0")
+    for decompose in (False, True):
+        with pytest.raises(ValueError, match="non-deterministic"):
+            emlint.relate(
+                dem,
+                circuit,
+                context={"relation_intent": "derived"},
+                decompose_errors=decompose,
+            )

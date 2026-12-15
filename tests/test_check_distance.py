@@ -530,7 +530,7 @@ def test_budget_never_turns_a_target_into_a_pass(budget, n):
 
 
 def test_estimate_only_wording_covers_both_directions():
-    """Issue #310: on the d=3 decomposed surface code the graph value (2) is
+    """On the d=3 decomposed surface code the graph value (2) is
     below the true distance (3), so the wording must not claim only that it
     can exceed it. Message only: the verdict and data keys are unchanged."""
     circuit = stim.Circuit.generated(

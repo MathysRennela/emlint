@@ -27,6 +27,7 @@ from emlint.codes import (
     from_yaml,
 )
 from emlint.codes.equiv import check_stabilizer_equality, stabilizer_equality
+from helpers import assert_failed
 
 
 def _run_cli(args: list[str]) -> tuple[str, str, int]:
@@ -183,6 +184,19 @@ DEGENERATE_CODE_CORPUS: list[tuple[str, CodeModel, bool]] = [
         ),
         False,
     ),
+    # An identity generator with the [[n, n]] claim.
+    (
+        "identity_generator_k_equals_n",
+        from_pauli_strings(3, ["III"], k_claimed=3),
+        False,
+    ),
+    # Commuting generators, non-commuting logicals
+    # (X1 X3 is the product of the two generators; Z1 Z3 anticommutes with both).
+    (
+        "non_commuting_logicals",
+        from_pauli_strings(3, ["XXI", "IXX"], ["XIX"], ["ZIZ"], k_claimed=1),
+        False,
+    ),
     (
         "non_css_five_qubit_clean",
         from_pauli_strings(
@@ -215,6 +229,273 @@ def test_degenerate_spec_corpus(
     for res in report.results:
         if res.counter_example_data is not None:
             json.dumps(res.counter_example_data)
+
+
+# Per-row named verdicts on a corpus of degenerate code specifications. For
+# every corpus row: the exact checks that fail (with their severity), the exact checks that
+# skip, and every other check passes. A regression that moves a failure from
+# the right check to a wrong one fails here, not only "some error fired".
+_PASS = "pass"
+_SKIP = "skip"
+
+_EXPECTED_VERDICTS: dict[str, dict[str, str]] = {
+    "rank_deficient_overclaimed_k": {
+        "redundant_stabilizers": "info",
+        "logical_dimension_corank": "error",
+    },
+    "duplicate_generator": {
+        "redundant_stabilizers": "info",
+        "logical_dimension_corank": "error",
+    },
+    "annihilated_minus_identity": {
+        "redundant_stabilizers": "error",
+        "stabilizer_commutativity": "error",
+        "logical_dimension_corank": _SKIP,
+        "logical_anticommutativity": _SKIP,
+        "logical_synthesis": _SKIP,
+    },
+    "empty_stabilizers_with_claimed_k": {
+        "logical_dimension_corank": "error",
+    },
+    "group_membership_trap": {
+        "logical_anticommutativity": "error",
+        "logical_synthesis": "error",
+    },
+    "k_gt_1_partial_input_challenge": {
+        "logical_anticommutativity": "error",
+        "logical_synthesis": "error",
+    },
+    "identity_generator_k_equals_n": {
+        "redundant_stabilizers": "info",
+        "logical_dimension_corank": "error",
+        "logical_anticommutativity": _SKIP,
+        "logical_synthesis": _SKIP,
+    },
+    "non_commuting_logicals": {
+        "logical_anticommutativity": "error",
+        "logical_synthesis": "error",
+    },
+    "non_css_five_qubit_clean": {},
+}
+
+# Offending-object contract: per failing check, a subset of
+# counter_example_data that names the offending generator / logical / Pauli /
+# claimed k, plus substrings the human-readable counter_example must carry.
+_OFFENDING: dict[str, dict[str, tuple[dict[str, object], tuple[str, ...]]]] = {
+    "rank_deficient_overclaimed_k": {
+        "redundant_stabilizers": (
+            {"dependencies": [{"generator": 2, "product_of": [0, 1]}]},
+            ("S[2] = S[0]*S[1]",),
+        ),
+        "logical_dimension_corank": (
+            {"k_computed": 1, "k_claimed": 0, "dependent_generators": [2]},
+            ("k_computed = 1", "k_claimed = 0", "dependent generators: [2]"),
+        ),
+    },
+    "duplicate_generator": {
+        "redundant_stabilizers": (
+            {"dependencies": [{"generator": 1, "product_of": [0], "pauli": "+ZZ"}]},
+            ("S[1] = S[0]",),
+        ),
+        "logical_dimension_corank": (
+            {"k_computed": 1, "k_claimed": 0, "dependent_generators": [1]},
+            ("k_computed = 1", "k_claimed = 0", "dependent generators: [1]"),
+        ),
+    },
+    "annihilated_minus_identity": {
+        "redundant_stabilizers": (
+            {
+                "sign_consistent": False,
+                "minus_identity_dependencies": [2],
+                "dependencies": [
+                    {
+                        "generator": 2,
+                        "pauli": "+YY",
+                        "product_of": [0, 1],
+                        "dependency_product_sign": "-",
+                    }
+                ],
+            },
+            ("S[2] = S[0]*S[1]", "-I"),
+        ),
+        "stabilizer_commutativity": (
+            {
+                "sub_finding": "minus_identity",
+                "num_anticommuting_pairs": 0,
+                "minus_identity_products": [{"generator": 2, "product_of": [0, 1, 2]}],
+            },
+            ("S[0]*S[1]*S[2] = -I",),
+        ),
+    },
+    "empty_stabilizers_with_claimed_k": {
+        "logical_dimension_corank": (
+            {
+                "num_generators": 0,
+                "rank": 0,
+                "k_claimed": 2,
+                "identity_generators": [],
+            },
+            ("rank S = 0", "k_claimed = 2", "the generator set is empty"),
+        ),
+    },
+    "group_membership_trap": {
+        "logical_anticommutativity": (
+            {
+                "reason": "relations",
+                "violations": [
+                    {
+                        "first": "X0",
+                        "second": "Z0",
+                        "first_pauli": "+Z_Z",
+                        "second_pauli": "+XXX",
+                        "expected": "anticommute",
+                    }
+                ],
+            },
+            ("X0 = +Z_Z", "Z0 = +XXX"),
+        ),
+        "logical_synthesis": (
+            {
+                "problems": [
+                    {
+                        "reason": "in_stabilizer_group",
+                        "logical": "X0",
+                        "pauli": "+Z_Z",
+                        "product_of": [0, 1],
+                    }
+                ],
+            },
+            ("X0 = +Z_Z equals S[0]*S[1]",),
+        ),
+    },
+    "k_gt_1_partial_input_challenge": {
+        "logical_anticommutativity": (
+            {
+                "reason": "basis_size",
+                "num_logical_x": 1,
+                "num_logical_z": 1,
+                "k_computed": 3,
+            },
+            ("k_computed = n - rank S = 4 - 1 = 3",),
+        ),
+        "logical_synthesis": (
+            {"k_computed": 3, "problems": [{"reason": "basis_size"}]},
+            ("2*k_computed = 2*(4 - 1) = 6",),
+        ),
+    },
+    "identity_generator_k_equals_n": {
+        "redundant_stabilizers": (
+            {"dependencies": [{"generator": 0, "identity": True, "product_of": []}]},
+            ("S[0] = +___ is the identity",),
+        ),
+        "logical_dimension_corank": (
+            {
+                "rank": 0,
+                "k_computed": 3,
+                "k_claimed": 3,
+                "identity_generators": [0],
+            },
+            ("rank S = 0", "k_claimed = 3", "every generator is the identity"),
+        ),
+    },
+    "non_commuting_logicals": {
+        "logical_anticommutativity": (
+            {
+                "reason": "relations",
+                "violations": [
+                    {
+                        "first": "X0",
+                        "second": "Z0",
+                        "first_pauli": "+X_X",
+                        "second_pauli": "+Z_Z",
+                        "expected": "anticommute",
+                    }
+                ],
+            },
+            ("X0 = +X_X", "Z0 = +Z_Z"),
+        ),
+        "logical_synthesis": (
+            {
+                "problems": [
+                    {
+                        "reason": "in_stabilizer_group",
+                        "logical": "X0",
+                        "pauli": "+X_X",
+                        "product_of": [0, 1],
+                    },
+                    {
+                        "reason": "not_in_normalizer",
+                        "logical": "Z0",
+                        "pauli": "+Z_Z",
+                        "anticommuting_generators": [0, 1],
+                    },
+                ],
+            },
+            ("X0 = +X_X equals S[0]*S[1]", "Z0 = +Z_Z anticommutes with S[0, 1]"),
+        ),
+    },
+}
+
+
+def _assert_matches(expected: object, actual: object, path: str) -> None:
+    """Dicts match as subsets (key by key), lists element-wise at equal length."""
+    if isinstance(expected, dict):
+        assert isinstance(actual, dict), (path, actual)
+        for key, value in expected.items():
+            assert key in actual, (path, key, actual)
+            _assert_matches(value, actual[key], f"{path}.{key}")
+    elif isinstance(expected, list):
+        assert isinstance(actual, list), (path, actual)
+        assert len(actual) == len(expected), (path, actual)
+        for i, (e, a) in enumerate(zip(expected, actual)):
+            _assert_matches(e, a, f"{path}[{i}]")
+    else:
+        assert actual == expected, (path, expected, actual)
+
+
+def test_corpus_expectations_cover_every_row() -> None:
+    labels = [row[0] for row in DEGENERATE_CODE_CORPUS]
+    assert sorted(_EXPECTED_VERDICTS) == sorted(labels)
+    for label, offending in _OFFENDING.items():
+        failing = {name for name, v in _EXPECTED_VERDICTS[label].items() if v != _SKIP}
+        assert set(offending) == failing, label
+
+
+@pytest.mark.parametrize(
+    ("label", "code", "expected_clean"),
+    DEGENERATE_CODE_CORPUS,
+    ids=[row[0] for row in DEGENERATE_CODE_CORPUS],
+)
+def test_degenerate_spec_corpus_named_verdicts(
+    label: str, code: CodeModel, expected_clean: bool
+) -> None:
+    report = check_code(code)
+    by_name = {r.name: r for r in report.results}
+    assert set(by_name) == set(CODE_CHECKS), label
+    expected = _EXPECTED_VERDICTS[label]
+    assert (not expected) == expected_clean, label
+    for name, res in by_name.items():
+        verdict = expected.get(name, _PASS)
+        assert res.rule_id == CODE_RULE_IDS[name], (label, name)
+        if verdict == _PASS:
+            assert res.passed and res.status == "verdict", (label, name, res.message)
+            assert res.counter_example is None, (label, name)
+        elif verdict == _SKIP:
+            assert res.status == "skipped" and not res.passed, (label, name)
+        else:
+            failed = assert_failed(res)
+            assert res.status == "verdict", (label, name)
+            assert res.severity == verdict, (label, name, res.severity)
+            assert failed.counter_example_data["rule_id"] == CODE_RULE_IDS[name]
+            data_subset, substrings = _OFFENDING[label][name]
+            _assert_matches(data_subset, failed.counter_example_data, f"{label}:{name}")
+            for text in substrings:
+                assert text in failed.counter_example, (
+                    label,
+                    name,
+                    text,
+                    failed.counter_example,
+                )
 
 
 def test_logical_anticommutativity_incomplete_basis_never_passes() -> None:
@@ -440,7 +721,7 @@ def test_code_report_header_and_no_dem_vacuity_text() -> None:
     report = check_code(from_json(json.dumps(_CLEAN_SPEC)))
     text = emlint.format_text(report)
     assert text.startswith(
-        "Qubits: 3  Logical qubits (supplied): 1  Stabilizer generators: 2"
+        "Qubits: 3  Logical qubits (computed): 1  Stabilizer generators: 2"
     )
     assert "Detectors:" not in text
     assert "DEM-only" not in text
@@ -590,7 +871,7 @@ def test_check_code_one_remaining_check_still_runs() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Issue #312: from_symplectic input types, claimed-parameter ranges,
+# from_symplectic input types, claimed-parameter ranges,
 # stabilizer_equality gating on -I
 # ---------------------------------------------------------------------------
 
@@ -695,3 +976,30 @@ def test_stabilizer_equality_skips_group_containing_minus_identity() -> None:
     redundant = from_pauli_strings(2, ["XX", "ZZ", "-YY"])
     assert check_stabilizer_equality(bell, redundant).passed
     assert check_stabilizer_equality(redundant, bell).passed
+
+
+def test_report_num_observables_is_k_computed_not_k_claimed() -> None:
+    """The report's logical count is the trusted k_computed = n - rank S on the
+    rank-reduced set, never the claim (a redundant generator changes nothing)."""
+    stabs = ["ZZI", "IZZ", "ZIZ"]  # third generator is the product of the first two
+    over = check_code(from_pauli_strings(3, stabs, k_claimed=2))
+    assert over.num_observables == 1
+    assert not over.all_passed()  # logical_dimension_corank still flags the claim
+    assert check_code(from_pauli_strings(3, stabs)).num_observables == 1
+
+
+@pytest.mark.parametrize(
+    ("n", "stabs"),
+    [(1, ["X", "Z"]), (2, ["ZZ", "-ZZ"])],
+    ids=["anticommuting", "sign_clash"],
+)
+def test_report_num_observables_is_zero_when_minus_identity_in_group(
+    n: int, stabs: list[str]
+) -> None:
+    """With -I in the group, n - rank S is no logical
+    dimension (it is -1 for ["X", "Z"]); the report carries 0 and says why."""
+    report = check_code(from_pauli_strings(n, stabs))
+    assert report.num_observables == 0
+    dimension = report.diagnostics["logical_dimension"]
+    assert dimension["computed"] is False and "-I" in dimension["reason"]
+    assert "Logical qubits (computed): not computed (-I" in emlint.format_text(report)

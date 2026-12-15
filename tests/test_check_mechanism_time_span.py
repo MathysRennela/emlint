@@ -452,7 +452,7 @@ def test_non_finite_coordinate_is_not_called_missing() -> None:
 
 
 def test_hints_name_the_declared_axis_and_do_not_suggest_it_again():
-    """Issue #310: with round_axis=0 declared, no hint may say "re-run with
+    """With round_axis=0 declared, no hint may say "re-run with
     round_axis=0" or call the axis "Stim's (x, y, t) convention"."""
     from emlint.checks.geometry import _bulk_time_span, _local_time_span
 

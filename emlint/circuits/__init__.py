@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from .context import CircuitContext
 from .determinism import check_noiseless_detector_determinism
+from .distance import check_distance
 from .faults import check_fault_propagation_weight, check_irreducible_hook_excess
 from .frontend import from_circuit
 from .leakage import check_leakage_relaxation_coverage, check_unheralded_leakage
@@ -29,6 +30,7 @@ from .records import check_measurement_coverage, check_record_lookback
 from .registry import (
     CIRCUIT_CHECK_SPECS,
     CIRCUIT_CHECKS,
+    CIRCUIT_RULE_IDS,
     DEFAULT_CIRCUIT_CHECKS,
     DETERMINISTIC_CIRCUIT_CHECKS,
     OPT_IN_CIRCUIT_CHECKS,
@@ -39,12 +41,14 @@ from .schedule import check_repeat_boundary_tick_consistency
 __all__ = [
     "CIRCUIT_CHECK_SPECS",
     "CIRCUIT_CHECKS",
+    "CIRCUIT_RULE_IDS",
     "CircuitCheckSpec",
     "CircuitContext",
     "DEFAULT_CIRCUIT_CHECKS",
     "DETERMINISTIC_CIRCUIT_CHECKS",
     "OPT_IN_CIRCUIT_CHECKS",
     "from_circuit",
+    "check_distance",
     "check_fault_propagation_weight",
     "check_irreducible_hook_excess",
     "check_leakage_relaxation_coverage",
