@@ -229,6 +229,11 @@ required context is missing is reported as `[inconclusive]` (deterministic
 checks, exit `2`) or `[skipped]` (warning checks, no effect on the exit code);
 it is never silently dropped.
 
+Under any profile, `detectability` requires `--context complete_syndrome=true`
+when applicable (otherwise it reports `[inconclusive]`); declare it only when
+the detectors form the complete available syndrome. `strict-dem` and
+`strict-dem-circuit` also require `circuit_role`.
+
 | Profile | For | Adds to the default checks | Leaves out | Also |
 |---|---|---|---|---|
 | `strict-dem` | Ordinary compiled DEMs assumed to be one decoding graph. | none | `detector_redundancy`, `mechanism_time_span`, `observable_independence` | `detectability` needs `circuit_role` and `complete_syndrome` context; `connectivity` stays a `warning` unless the run declares `single_decoding_graph=true`. |
@@ -323,9 +328,20 @@ options are declared with `--dem-option KEY=VALUE` (repeatable; the same names
 and values as for `--localize`, below). For example, a circuit with
 `HERALDED_ERASE`, `HERALDED_PAULI_CHANNEL_1` or `ELSE_CORRELATED_ERROR` cannot
 be lowered under the defaults, and `circuit_dem_lowering` then fails at
-`error`; `--dem-option approximate_disjoint_errors=true` lowers it. A circuit with a
-non-deterministic detector fails `circuit_dem_lowering` at `error`; with
-`--dem-option allow_gauge_detectors=true` it lowers, and
+`error`. Depending on their probabilities (common in biased-noise and
+hardware-calibrated circuits), `PAULI_CHANNEL_1` and `PAULI_CHANNEL_2` may
+also fail lowering under the defaults; `--dem-option
+approximate_disjoint_errors=true` lowers them:
+
+```bash
+emlint check --circuit biased_memory.stim \
+    --dem-option approximate_disjoint_errors=true \
+    --profile surface-code-circuit \
+    --context complete_syndrome=true
+```
+
+A circuit with a non-deterministic detector fails `circuit_dem_lowering` at
+`error`; with `--dem-option allow_gauge_detectors=true` it lowers, and
 `noiseless_detector_determinism`, in the default circuit battery, still fails
 at `error`. The guarantee holds only when that check runs: a `--check` or
 `--only` selection without it exits `0` on such a circuit. The options used are
